@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0
+
+- Batch transactions (XLS-56), enabled on mainnet with BatchV1_1 and fixBatchV1_2, were already stored, indexed and answered like Clio: `tx`, `account_tx`, `ledger` and `proof_tx`, for the Batch and for each inner transaction. A test now pins this down on two real mainnet Batches and three of their inner transactions, against the answers of public Clio. Before the test, 268 answers on 29 random ledgers since mid-October, hot and cold, matched public Clio, and `witness-verify evidence` accepted a `proof_tx` package for an inner transaction.
+
 ## 0.5.5
 
 - `vault_info` is answered from Astraea's own data on any validated ledger with state, as in Clio: the Vault by `vault_id` or by `owner` and `seq`, with its share issuance under `shares`, and Clio's errors. It used to go to the node only for the current or closed ledger, and returned `unknownCmd` otherwise. A test compares the answers and errors with those public Clio gave for two devnet vaults. Unlike Clio, `ledger_hash` is honoured.
