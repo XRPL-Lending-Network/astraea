@@ -539,6 +539,55 @@ impl Engine {
         Ok(m)
     }
 
+    /// account_mptoken_issuances: the MPT issuances an account created, as in
+    /// Clio 2.7: walks the owner directory like account_objects (the limit
+    /// counts every entry walked), and renders each issuance with its flags
+    /// spelled out.
+    pub(crate) fn account_mptoken_issuances(
+        &self,
+        p: &Map<String, Value>,
+    ) -> Res<Map<String, Value>> {
+        let limit = owned_limit(p)?;
+        let cursor = parse_cursor(p)?;
+        let (account, seq, hash) = self.owner_at(p, true)?;
+        let issuer = json!(xrpl_json::account(&account));
+        let mut issuances = Vec::new();
+        let marker = self.owned(&account, seq, limit, cursor, false, &mut |k, d| {
+            let node = xrpl_json::ledger_entry(k, d).map_err(internal)?;
+            if node.get("LedgerEntryType").and_then(Value::as_str) == Some("MPTokenIssuance") {
+                issuances.push(mpt_issuance(&account, &node, &issuer));
+            }
+            Ok(())
+        })?;
+        Ok(owned_answer(
+            p,
+            hash,
+            seq,
+            limit,
+            "mpt_issuances",
+            issuances,
+            marker,
+        ))
+    }
+
+    /// account_mptokens: the MPT balances an account holds, as in Clio 2.7.
+    pub(crate) fn account_mptokens(&self, p: &Map<String, Value>) -> Res<Map<String, Value>> {
+        let limit = owned_limit(p)?;
+        let cursor = parse_cursor(p)?;
+        let (account, seq, hash) = self.owner_at(p, true)?;
+        let mut tokens = Vec::new();
+        let marker = self.owned(&account, seq, limit, cursor, false, &mut |k, d| {
+            let node = xrpl_json::ledger_entry(k, d).map_err(internal)?;
+            if node.get("LedgerEntryType").and_then(Value::as_str) == Some("MPToken") {
+                tokens.push(mptoken(k, &node));
+            }
+            Ok(())
+        })?;
+        Ok(owned_answer(
+            p, hash, seq, limit, "mptokens", tokens, marker,
+        ))
+    }
+
     /// mpt_holders: holders of an MPT issuance, as in Clio 2.8: in ascending
     /// account order, limit 1…100 (default 50), marker is the last returned
     /// account (hex); a marker is present when the page is full.
@@ -797,6 +846,151 @@ fn line(
 }
 
 /// An offer in account_offers: Clio's `AccountOffersHandler::addOffer`.
+/// The answer of account_mptoken_issuances and account_mptokens.
+fn owned_answer(
+    p: &Map<String, Value>,
+    hash: [u8; 32],
+    seq: u32,
+    limit: u32,
+    field: &str,
+    items: Vec<Value>,
+    marker: Option<String>,
+) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("account".into(), p["account"].clone());
+    m.insert("ledger_hash".into(), json!(hex::encode_upper(hash)));
+    m.insert("ledger_index".into(), json!(seq));
+    m.insert("validated".into(), json!(true));
+    m.insert("limit".into(), json!(limit));
+    m.insert(field.into(), Value::Array(items));
+    if let Some(mk) = marker {
+        m.insert("marker".into(), json!(mk));
+    }
+    m
+}
+
+/// `field` of `node` under `name`, if present. UInt64 amounts already come as
+/// base-10 strings from the decoder, as `STUInt64::getJson` renders them.
+fn copy(out: &mut Map<String, Value>, node: &Map<String, Value>, field: &str, name: &str) {
+    if let Some(v) = node.get(field) {
+        out.insert(name.into(), v.clone());
+    }
+}
+
+/// `name: true` for every bit of `mask` set in `bits`, as Clio does.
+fn flags(out: &mut Map<String, Value>, bits: u64, table: &[(u64, &str)]) {
+    for (mask, name) in table {
+        if bits & mask != 0 {
+            out.insert((*name).into(), json!(true));
+        }
+    }
+}
+
+const MPT_ISSUANCE_FLAGS: [(u64, &str); 8] = [
+    (0x01, "mpt_locked"),
+    (0x02, "mpt_can_lock"),
+    (0x04, "mpt_require_auth"),
+    (0x08, "mpt_can_escrow"),
+    (0x10, "mpt_can_trade"),
+    (0x20, "mpt_can_transfer"),
+    (0x40, "mpt_can_clawback"),
+    (0x80, "mpt_can_hold_confidential_balance"),
+];
+
+/// `ImmutableFlags` (DynamicMPT): settings the issuer may no longer change.
+const MPT_IMMUTABLE_FLAGS: [(u64, &str); 9] = [
+    (0x02, "mpt_immutable_can_lock"),
+    (0x04, "mpt_immutable_require_auth"),
+    (0x08, "mpt_immutable_can_escrow"),
+    (0x10, "mpt_immutable_can_trade"),
+    (0x20, "mpt_immutable_can_transfer"),
+    (0x40, "mpt_immutable_can_clawback"),
+    (0x80, "mpt_immutable_can_hold_confidential_balance"),
+    (0x0001_0000, "mpt_immutable_metadata"),
+    (0x0002_0000, "mpt_immutable_transfer_fee"),
+];
+
+fn mpt_issuance(account: &[u8; 20], node: &Map<String, Value>, issuer: &Value) -> Value {
+    let mut out = Map::new();
+    // The MPTID: the issuance's Sequence, then the issuer's account ID.
+    let seq = node
+        .get("Sequence")
+        .and_then(Value::as_u64)
+        .and_then(|s| u32::try_from(s).ok())
+        .unwrap_or(0);
+    let mut id = seq.to_be_bytes().to_vec();
+    id.extend_from_slice(account);
+    out.insert("mpt_issuance_id".into(), json!(hex::encode_upper(id)));
+    out.insert("issuer".into(), issuer.clone());
+    copy(&mut out, node, "Sequence", "sequence");
+    copy(&mut out, node, "TransferFee", "transfer_fee");
+    copy(&mut out, node, "AssetScale", "asset_scale");
+    copy(&mut out, node, "MaximumAmount", "maximum_amount");
+    copy(&mut out, node, "OutstandingAmount", "outstanding_amount");
+    copy(&mut out, node, "LockedAmount", "locked_amount");
+    copy(&mut out, node, "MPTokenMetadata", "mptoken_metadata");
+    copy(&mut out, node, "DomainID", "domain_id");
+    flags(
+        &mut out,
+        node.get("Flags").and_then(Value::as_u64).unwrap_or(0),
+        &MPT_ISSUANCE_FLAGS,
+    );
+    if let Some(bits) = node.get("ImmutableFlags").and_then(Value::as_u64) {
+        flags(&mut out, bits, &MPT_IMMUTABLE_FLAGS);
+    }
+    copy(
+        &mut out,
+        node,
+        "ConfidentialOutstandingAmount",
+        "confidential_outstanding_amount",
+    );
+    copy(
+        &mut out,
+        node,
+        "IssuerEncryptionKey",
+        "issuer_encryption_key",
+    );
+    copy(
+        &mut out,
+        node,
+        "AuditorEncryptionKey",
+        "auditor_encryption_key",
+    );
+    Value::Object(out)
+}
+
+fn mptoken(key: &[u8; 32], node: &Map<String, Value>) -> Value {
+    let mut out = Map::new();
+    out.insert("mpt_id".into(), json!(hex::encode_upper(key)));
+    copy(&mut out, node, "Account", "account");
+    copy(&mut out, node, "MPTokenIssuanceID", "mpt_issuance_id");
+    // MPTAmount is a default field: absent in the object means zero.
+    out.insert(
+        "mpt_amount".into(),
+        node.get("MPTAmount").cloned().unwrap_or_else(|| json!("0")),
+    );
+    copy(&mut out, node, "LockedAmount", "locked_amount");
+    flags(
+        &mut out,
+        node.get("Flags").and_then(Value::as_u64).unwrap_or(0),
+        &[(0x01, "mpt_locked"), (0x02, "mpt_authorized")],
+    );
+    for (field, name) in [
+        ("ConfidentialBalanceInbox", "confidential_balance_inbox"),
+        (
+            "ConfidentialBalanceSpending",
+            "confidential_balance_spending",
+        ),
+        ("ConfidentialBalanceVersion", "confidential_balance_version"),
+        ("IssuerEncryptedBalance", "issuer_encrypted_balance"),
+        ("AuditorEncryptedBalance", "auditor_encrypted_balance"),
+        ("HolderEncryptionKey", "holder_encryption_key"),
+    ] {
+        copy(&mut out, node, field, name);
+    }
+    Value::Object(out)
+}
+
 fn offer(key: &[u8; 32], node: &Map<String, Value>) -> Res<Value> {
     for f in ["TakerPays", "TakerGets", "BookDirectory"] {
         if !node.contains_key(f) {

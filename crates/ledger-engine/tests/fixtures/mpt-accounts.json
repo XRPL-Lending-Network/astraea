@@ -1,0 +1,514 @@
+{
+ "source": "public Clio: clio.devnet.rippletest.net and s2.ripple.com, api_version 2, fetched 2026-11-29",
+ "networks": {
+  "devnet": {
+   "ledger_index": 86991,
+   "accounts": {
+    "issuer": "rKT4e1BFwSCvgkHUp6HduomP8T3ZfdmzJc",
+    "holder": "rNAd2U1Bm2Z2qNC1EyYQy8EEUDUZCFSHjS"
+   },
+   "objects": [
+    {
+     "index": "00068A73064480509F13775092FEC2AA940429623ECAF83A8DCB35F155A668C1",
+     "binary": "11007F2200000000250000A520340000000000000000301D000000000000271055864817E3B2B4133C0A1A7D73200F3F06FDE8F7E19A44A1E85861F019A2D2FE66811498EEA05588D9BECBF81CE57E5BAEB972F0F3EFE001150000A51AB0D1281FED73DF531FB4241996286AF76F33602B"
+    },
+    {
+     "index": "0087DA159CC59D71E582A5AD3B23785B75888825B21500944E5045FA437BB2A2",
+     "binary": "11007E1401F4220000002024000090CA25000090D52035000000043400000000000000003019000000000000000055D8EB076449E8B85DA83929718B2F37D1CA030365688101C3B5C1A1220E8C205D701E04303030348414CA6F276CC12CB85990125526FFB7A75173C0820B"
+    },
+    {
+     "index": "1E6AC95C8B9FC66BC0E55E968FC98224B9BCF48A5329CADCD2D8F100AD9A1BEC",
+     "binary": "110061220000000024000090D525000090D52D0000000155D8EB076449E8B85DA83929718B2F37D1CA030365688101C3B5C1A1220E8C205D6240000000026259F58114CA6F276CC12CB85990125526FFB7A75173C0820B"
+    },
+    {
+     "index": "4BC16A681415E20E18CF1D075FB33D07962FE86B2D4865D2842A5776CE8A9B31",
+     "binary": "1100642200000000250000A52055864817E3B2B4133C0A1A7D73200F3F06FDE8F7E19A44A1E85861F019A2D2FE66584BC16A681415E20E18CF1D075FB33D07962FE86B2D4865D2842A5776CE8A9B31821498EEA05588D9BECBF81CE57E5BAEB972F0F3EFE001134000068A73064480509F13775092FEC2AA940429623ECAF83A8DCB35F155A668C1BCC3F54D3C6BB5E128542EBA41FD24A8BB2F53D58AB0B44D59CFB13E251CBF9C"
+    },
+    {
+     "index": "BCC3F54D3C6BB5E128542EBA41FD24A8BB2F53D58AB0B44D59CFB13E251CBF9C",
+     "binary": "1100752200000000240000A51C250000A5202025329C420534000000000000000039000000000000000055864817E3B2B4133C0A1A7D73200F3F06FDE8F7E19A44A1E85861F019A2D2FE66616000000000000027100000A51AB0D1281FED73DF531FB4241996286AF76F33602B811498EEA05588D9BECBF81CE57E5BAEB972F0F3EFE0831461BC1C864B17ECFDB6F5CAAC062054828289ADDD"
+    },
+    {
+     "index": "CBEA6BC46B9D5A14A0320EB808FD8B95A89CBDF2D5759D961CB352675B46A651",
+     "binary": "1100612200000000240000A51D250000A5202D0000000255864817E3B2B4133C0A1A7D73200F3F06FDE8F7E19A44A1E85861F019A2D2FE666240000000026259FE811498EEA05588D9BECBF81CE57E5BAEB972F0F3EFE0"
+    },
+    {
+     "index": "D506DBDD6D6E335071A67446F925EC7E18B093728DFE7BDA812FECE8870D5CE5",
+     "binary": "110064220000000025000090CB551FF157EDDB1F474C5ABD635E51E48B8A71F5CE19E5F89BB9CC5DCDC551D7976758D506DBDD6D6E335071A67446F925EC7E18B093728DFE7BDA812FECE8870D5CE58214CA6F276CC12CB85990125526FFB7A75173C0820B0113200087DA159CC59D71E582A5AD3B23785B75888825B21500944E5045FA437BB2A2"
+    }
+   ],
+   "asks": [
+    {
+     "method": "account_mptoken_issuances",
+     "params": {
+      "account": "rKT4e1BFwSCvgkHUp6HduomP8T3ZfdmzJc",
+      "ledger_index": 86991,
+      "api_version": 2
+     },
+     "clio": {
+      "account": "rKT4e1BFwSCvgkHUp6HduomP8T3ZfdmzJc",
+      "ledger_hash": "63B5155E65162A71B7675CD2DC7B07693F600AEAD251DEBA0F4F599570D71F27",
+      "ledger_index": 86991,
+      "validated": true,
+      "limit": 200,
+      "mpt_issuances": [
+       {
+        "mpt_issuance_id": "000090CACA6F276CC12CB85990125526FFB7A75173C0820B",
+        "issuer": "rKT4e1BFwSCvgkHUp6HduomP8T3ZfdmzJc",
+        "sequence": 37066,
+        "transfer_fee": 500,
+        "outstanding_amount": "0",
+        "mptoken_metadata": "30303034",
+        "mpt_can_transfer": true,
+        "mpt_immutable_require_auth": true
+       }
+      ],
+      "status": "success"
+     }
+    },
+    {
+     "method": "account_mptoken_issuances",
+     "params": {
+      "account": "rKT4e1BFwSCvgkHUp6HduomP8T3ZfdmzJc",
+      "ledger_index": 86991,
+      "api_version": 2,
+      "limit": 10
+     },
+     "clio": {
+      "account": "rKT4e1BFwSCvgkHUp6HduomP8T3ZfdmzJc",
+      "ledger_hash": "63B5155E65162A71B7675CD2DC7B07693F600AEAD251DEBA0F4F599570D71F27",
+      "ledger_index": 86991,
+      "validated": true,
+      "limit": 10,
+      "mpt_issuances": [
+       {
+        "mpt_issuance_id": "000090CACA6F276CC12CB85990125526FFB7A75173C0820B",
+        "issuer": "rKT4e1BFwSCvgkHUp6HduomP8T3ZfdmzJc",
+        "sequence": 37066,
+        "transfer_fee": 500,
+        "outstanding_amount": "0",
+        "mptoken_metadata": "30303034",
+        "mpt_can_transfer": true,
+        "mpt_immutable_require_auth": true
+       }
+      ],
+      "status": "success"
+     }
+    },
+    {
+     "method": "account_mptokens",
+     "params": {
+      "account": "rKT4e1BFwSCvgkHUp6HduomP8T3ZfdmzJc",
+      "ledger_index": 86991,
+      "api_version": 2
+     },
+     "clio": {
+      "account": "rKT4e1BFwSCvgkHUp6HduomP8T3ZfdmzJc",
+      "ledger_hash": "63B5155E65162A71B7675CD2DC7B07693F600AEAD251DEBA0F4F599570D71F27",
+      "ledger_index": 86991,
+      "validated": true,
+      "limit": 200,
+      "mptokens": [],
+      "status": "success"
+     }
+    },
+    {
+     "method": "account_mptokens",
+     "params": {
+      "account": "rKT4e1BFwSCvgkHUp6HduomP8T3ZfdmzJc",
+      "ledger_index": 86991,
+      "api_version": 2,
+      "limit": 10
+     },
+     "clio": {
+      "account": "rKT4e1BFwSCvgkHUp6HduomP8T3ZfdmzJc",
+      "ledger_hash": "63B5155E65162A71B7675CD2DC7B07693F600AEAD251DEBA0F4F599570D71F27",
+      "ledger_index": 86991,
+      "validated": true,
+      "limit": 10,
+      "mptokens": [],
+      "status": "success"
+     }
+    },
+    {
+     "method": "account_mptoken_issuances",
+     "params": {
+      "account": "rNAd2U1Bm2Z2qNC1EyYQy8EEUDUZCFSHjS",
+      "ledger_index": 86991,
+      "api_version": 2
+     },
+     "clio": {
+      "account": "rNAd2U1Bm2Z2qNC1EyYQy8EEUDUZCFSHjS",
+      "ledger_hash": "63B5155E65162A71B7675CD2DC7B07693F600AEAD251DEBA0F4F599570D71F27",
+      "ledger_index": 86991,
+      "validated": true,
+      "limit": 200,
+      "mpt_issuances": [],
+      "status": "success"
+     }
+    },
+    {
+     "method": "account_mptoken_issuances",
+     "params": {
+      "account": "rNAd2U1Bm2Z2qNC1EyYQy8EEUDUZCFSHjS",
+      "ledger_index": 86991,
+      "api_version": 2,
+      "limit": 10
+     },
+     "clio": {
+      "account": "rNAd2U1Bm2Z2qNC1EyYQy8EEUDUZCFSHjS",
+      "ledger_hash": "63B5155E65162A71B7675CD2DC7B07693F600AEAD251DEBA0F4F599570D71F27",
+      "ledger_index": 86991,
+      "validated": true,
+      "limit": 10,
+      "mpt_issuances": [],
+      "status": "success"
+     }
+    },
+    {
+     "method": "account_mptokens",
+     "params": {
+      "account": "rNAd2U1Bm2Z2qNC1EyYQy8EEUDUZCFSHjS",
+      "ledger_index": 86991,
+      "api_version": 2
+     },
+     "clio": {
+      "account": "rNAd2U1Bm2Z2qNC1EyYQy8EEUDUZCFSHjS",
+      "ledger_hash": "63B5155E65162A71B7675CD2DC7B07693F600AEAD251DEBA0F4F599570D71F27",
+      "ledger_index": 86991,
+      "validated": true,
+      "limit": 200,
+      "mptokens": [
+       {
+        "mpt_id": "00068A73064480509F13775092FEC2AA940429623ECAF83A8DCB35F155A668C1",
+        "account": "rNAd2U1Bm2Z2qNC1EyYQy8EEUDUZCFSHjS",
+        "mpt_issuance_id": "0000A51AB0D1281FED73DF531FB4241996286AF76F33602B",
+        "mpt_amount": "0",
+        "locked_amount": "10000"
+       }
+      ],
+      "status": "success"
+     }
+    },
+    {
+     "method": "account_mptokens",
+     "params": {
+      "account": "rNAd2U1Bm2Z2qNC1EyYQy8EEUDUZCFSHjS",
+      "ledger_index": 86991,
+      "api_version": 2,
+      "limit": 10
+     },
+     "clio": {
+      "account": "rNAd2U1Bm2Z2qNC1EyYQy8EEUDUZCFSHjS",
+      "ledger_hash": "63B5155E65162A71B7675CD2DC7B07693F600AEAD251DEBA0F4F599570D71F27",
+      "ledger_index": 86991,
+      "validated": true,
+      "limit": 10,
+      "mptokens": [
+       {
+        "mpt_id": "00068A73064480509F13775092FEC2AA940429623ECAF83A8DCB35F155A668C1",
+        "account": "rNAd2U1Bm2Z2qNC1EyYQy8EEUDUZCFSHjS",
+        "mpt_issuance_id": "0000A51AB0D1281FED73DF531FB4241996286AF76F33602B",
+        "mpt_amount": "0",
+        "locked_amount": "10000"
+       }
+      ],
+      "status": "success"
+     }
+    },
+    {
+     "method": "account_mptokens",
+     "params": {
+      "account": "rrrrrrrrrrrrrrrrrrrrBZbvji",
+      "ledger_index": 86991,
+      "api_version": 2
+     },
+     "clio": {
+      "error": "actNotFound",
+      "error_code": 19,
+      "error_message": "Account not found.",
+      "status": "error",
+      "type": "response",
+      "request": {
+       "method": "account_mptokens",
+       "params": [
+        {
+         "account": "rrrrrrrrrrrrrrrrrrrrBZbvji",
+         "ledger_index": 86991,
+         "api_version": 2
+        }
+       ]
+      }
+     }
+    }
+   ]
+  },
+  "mainnet": {
+   "ledger_index": 108642352,
+   "accounts": {
+    "issuer": "r4Pw9zC4WYy5MqRJrrRQMwGHqR6tyvMkhE",
+    "holder": "rKJv375JEgJuuBYhcPWPeieZVFffdvTpyi"
+   },
+   "objects": [
+    {
+     "index": "0DA0A65477A0A24509E75F62A5F8E45E3B2CB36023AD06C0D8AD41C58154BF12",
+     "binary": "11007E2200000066240678E55E250678E92F340000000000000000301800000000009896803019000000000000271055F9291501A143D6B59C5252B49B109D078ADACE1EC0031B78B4511E75F8EC62B0701EA87B227469636B6572223A2254535431222C226E616D65223A2257616C6C657420546573742031222C2264657363223A225465737420746F6B656E20666F722077616C6C657420636865636B732C206E6F2076616C7565222C2269636F6E223A227872706C2E6F72672F66617669636F6E2E69636F222C2261737365745F636C617373223A226F74686572222C226973737565725F6E616D65223A225465737420497373756572227D8414EA8B6F54CE316A65B480346734D7C11DE7C28AD0051002"
+    },
+    {
+     "index": "2CF69A9248E1259648027BC13FA53EB6490EE366CBDA2D54711CD65CB4D500DA",
+     "binary": "1100612200000000240678E565250678EAB72D0000000255F4ED0098E54FC5DB2A9D9EFB8F1F01FA15ED05EB3C23D33F79CFA7AD86E8E0126240000000001E81748114EA8B6F54CE316A65B480346734D7C11DE7C28AD0"
+    },
+    {
+     "index": "83BBA73918625D4AD566D89AA146312A136A5820C000544C74D7DAA240FB4CF7",
+     "binary": "1100612200000000240673EA63250678D5C82D0000000255C4E70E176B4DB9E0335ACD0D61BD21D8D7098387F0B4BAB95D260B02037613956240000000000F42268114C8D5AF6CC82D3A383FCAF45DD776820D2FCC9FDD"
+    },
+    {
+     "index": "8659953CEC2E93FAF41D2FBA753E8D8F63E09D1AE788C0EC2020EB65FC136728",
+     "binary": "11007F2200000002250678D5CC340000000000000000301A00000000000009C4552E5FD97E3B0BF4F29D49BD2D0DD74D8EE12CB77577DC15DD88617F402BCF64658114C8D5AF6CC82D3A383FCAF45DD776820D2FCC9FDD011505FACC56561E39FA605779B829BB5974E82B40AF173D6AF3"
+    },
+    {
+     "index": "8BC5A9D33A49AE9B138BBC6965486D107A7A58C0B6158CA9B840B2FD026D871C",
+     "binary": "11007F2200000002250674BBCE340000000000000000301A0000000000001388551156A8538D0F5167F0FCBDA7176840870272C8B4CE7E689F3780C8738DA24BBA8114C8D5AF6CC82D3A383FCAF45DD776820D2FCC9FDD011505FAC88D561E39FA605779B829BB5974E82B40AF173D6AF3"
+    },
+    {
+     "index": "B120B368A33282D3285ECC054C0E4730169D0466614CD1AB5EFC95A7B261074B",
+     "binary": "1100642200000000250678D5C855C4E70E176B4DB9E0335ACD0D61BD21D8D7098387F0B4BAB95D260B020376139558B120B368A33282D3285ECC054C0E4730169D0466614CD1AB5EFC95A7B261074B8214C8D5AF6CC82D3A383FCAF45DD776820D2FCC9FDD0113408659953CEC2E93FAF41D2FBA753E8D8F63E09D1AE788C0EC2020EB65FC1367288BC5A9D33A49AE9B138BBC6965486D107A7A58C0B6158CA9B840B2FD026D871C"
+    },
+    {
+     "index": "E4A53D69665C07DDEB6D8912A1C1B16ED9E7B56B6AF7E97079D2C2F69A3FFE7E",
+     "binary": "11007E2200000066240678E561250678EAB7340000000000000000301800000000009896803019000000000000271055F4ED0098E54FC5DB2A9D9EFB8F1F01FA15ED05EB3C23D33F79CFA7AD86E8E012701E907B2274223A2254535432222C226E223A2257616C6C657420546573742032222C2264223A225465737420746F6B656E20666F722077616C6C657420636865636B732C206E6F2076616C7565222C2269223A2268747470733A2F2F7872706C2E6F72672F66617669636F6E2E69636F222C226163223A226F74686572222C22696E223A225465737420497373756572227D8414EA8B6F54CE316A65B480346734D7C11DE7C28AD0051002"
+    },
+    {
+     "index": "F382A1BB422FE491C343620FD5676A82305CFC2AAFE041AE13CAB3D7C3C4F0E4",
+     "binary": "1100642200000000250678EA5455469C644003B0BD7C5688D6A7F08C99820FE7F860C4DC7D6A1F3E8078F934E9E258F382A1BB422FE491C343620FD5676A82305CFC2AAFE041AE13CAB3D7C3C4F0E48214EA8B6F54CE316A65B480346734D7C11DE7C28AD00113400DA0A65477A0A24509E75F62A5F8E45E3B2CB36023AD06C0D8AD41C58154BF12E4A53D69665C07DDEB6D8912A1C1B16ED9E7B56B6AF7E97079D2C2F69A3FFE7E"
+    }
+   ],
+   "asks": [
+    {
+     "method": "account_mptoken_issuances",
+     "params": {
+      "account": "r4Pw9zC4WYy5MqRJrrRQMwGHqR6tyvMkhE",
+      "ledger_index": 108642352,
+      "api_version": 2
+     },
+     "clio": {
+      "account": "r4Pw9zC4WYy5MqRJrrRQMwGHqR6tyvMkhE",
+      "ledger_hash": "07BCE2869AAC648C30E2867B27BC0D2C7C52FF9A6B2BEE210492AF90FF5106C8",
+      "ledger_index": 108642352,
+      "validated": true,
+      "limit": 200,
+      "mpt_issuances": [
+       {
+        "mpt_issuance_id": "0DA0A65477A0A24509E75F62A5F8E45E3B2CB36023AD06C0D8AD41C58154BF12",
+        "issuer": "r4Pw9zC4WYy5MqRJrrRQMwGHqR6tyvMkhE",
+        "sequence": 108586334,
+        "asset_scale": 2,
+        "maximum_amount": "10000000",
+        "outstanding_amount": "10000",
+        "mptoken_metadata": "7B227469636B6572223A2254535431222C226E616D65223A2257616C6C657420546573742031222C2264657363223A225465737420746F6B656E20666F722077616C6C657420636865636B732C206E6F2076616C7565222C2269636F6E223A227872706C2E6F72672F66617669636F6E2E69636F222C2261737365745F636C617373223A226F74686572222C226973737565725F6E616D65223A225465737420497373756572227D",
+        "mpt_can_lock": true,
+        "mpt_require_auth": true,
+        "mpt_can_transfer": true,
+        "mpt_can_clawback": true
+       },
+       {
+        "mpt_issuance_id": "E4A53D69665C07DDEB6D8912A1C1B16ED9E7B56B6AF7E97079D2C2F69A3FFE7E",
+        "issuer": "r4Pw9zC4WYy5MqRJrrRQMwGHqR6tyvMkhE",
+        "sequence": 108586337,
+        "asset_scale": 2,
+        "maximum_amount": "10000000",
+        "outstanding_amount": "10000",
+        "mptoken_metadata": "7B2274223A2254535432222C226E223A2257616C6C657420546573742032222C2264223A225465737420746F6B656E20666F722077616C6C657420636865636B732C206E6F2076616C7565222C2269223A2268747470733A2F2F7872706C2E6F72672F66617669636F6E2E69636F222C226163223A226F74686572222C22696E223A225465737420497373756572227D",
+        "mpt_can_lock": true,
+        "mpt_require_auth": true,
+        "mpt_can_transfer": true,
+        "mpt_can_clawback": true
+       }
+      ],
+      "status": "success"
+     }
+    },
+    {
+     "method": "account_mptoken_issuances",
+     "params": {
+      "account": "r4Pw9zC4WYy5MqRJrrRQMwGHqR6tyvMkhE",
+      "ledger_index": 108642352,
+      "api_version": 2,
+      "limit": 10
+     },
+     "clio": {
+      "account": "r4Pw9zC4WYy5MqRJrrRQMwGHqR6tyvMkhE",
+      "ledger_hash": "07BCE2869AAC648C30E2867B27BC0D2C7C52FF9A6B2BEE210492AF90FF5106C8",
+      "ledger_index": 108642352,
+      "validated": true,
+      "limit": 10,
+      "mpt_issuances": [
+       {
+        "mpt_issuance_id": "0DA0A65477A0A24509E75F62A5F8E45E3B2CB36023AD06C0D8AD41C58154BF12",
+        "issuer": "r4Pw9zC4WYy5MqRJrrRQMwGHqR6tyvMkhE",
+        "sequence": 108586334,
+        "asset_scale": 2,
+        "maximum_amount": "10000000",
+        "outstanding_amount": "10000",
+        "mptoken_metadata": "7B227469636B6572223A2254535431222C226E616D65223A2257616C6C657420546573742031222C2264657363223A225465737420746F6B656E20666F722077616C6C657420636865636B732C206E6F2076616C7565222C2269636F6E223A227872706C2E6F72672F66617669636F6E2E69636F222C2261737365745F636C617373223A226F74686572222C226973737565725F6E616D65223A225465737420497373756572227D",
+        "mpt_can_lock": true,
+        "mpt_require_auth": true,
+        "mpt_can_transfer": true,
+        "mpt_can_clawback": true
+       },
+       {
+        "mpt_issuance_id": "E4A53D69665C07DDEB6D8912A1C1B16ED9E7B56B6AF7E97079D2C2F69A3FFE7E",
+        "issuer": "r4Pw9zC4WYy5MqRJrrRQMwGHqR6tyvMkhE",
+        "sequence": 108586337,
+        "asset_scale": 2,
+        "maximum_amount": "10000000",
+        "outstanding_amount": "10000",
+        "mptoken_metadata": "7B2274223A2254535432222C226E223A2257616C6C657420546573742032222C2264223A225465737420746F6B656E20666F722077616C6C657420636865636B732C206E6F2076616C7565222C2269223A2268747470733A2F2F7872706C2E6F72672F66617669636F6E2E69636F222C226163223A226F74686572222C22696E223A225465737420497373756572227D",
+        "mpt_can_lock": true,
+        "mpt_require_auth": true,
+        "mpt_can_transfer": true,
+        "mpt_can_clawback": true
+       }
+      ],
+      "status": "success"
+     }
+    },
+    {
+     "method": "account_mptokens",
+     "params": {
+      "account": "r4Pw9zC4WYy5MqRJrrRQMwGHqR6tyvMkhE",
+      "ledger_index": 108642352,
+      "api_version": 2
+     },
+     "clio": {
+      "account": "r4Pw9zC4WYy5MqRJrrRQMwGHqR6tyvMkhE",
+      "ledger_hash": "07BCE2869AAC648C30E2867B27BC0D2C7C52FF9A6B2BEE210492AF90FF5106C8",
+      "ledger_index": 108642352,
+      "validated": true,
+      "limit": 200,
+      "mptokens": [],
+      "status": "success"
+     }
+    },
+    {
+     "method": "account_mptokens",
+     "params": {
+      "account": "r4Pw9zC4WYy5MqRJrrRQMwGHqR6tyvMkhE",
+      "ledger_index": 108642352,
+      "api_version": 2,
+      "limit": 10
+     },
+     "clio": {
+      "account": "r4Pw9zC4WYy5MqRJrrRQMwGHqR6tyvMkhE",
+      "ledger_hash": "07BCE2869AAC648C30E2867B27BC0D2C7C52FF9A6B2BEE210492AF90FF5106C8",
+      "ledger_index": 108642352,
+      "validated": true,
+      "limit": 10,
+      "mptokens": [],
+      "status": "success"
+     }
+    },
+    {
+     "method": "account_mptoken_issuances",
+     "params": {
+      "account": "rKJv375JEgJuuBYhcPWPeieZVFffdvTpyi",
+      "ledger_index": 108642352,
+      "api_version": 2
+     },
+     "clio": {
+      "account": "rKJv375JEgJuuBYhcPWPeieZVFffdvTpyi",
+      "ledger_hash": "07BCE2869AAC648C30E2867B27BC0D2C7C52FF9A6B2BEE210492AF90FF5106C8",
+      "ledger_index": 108642352,
+      "validated": true,
+      "limit": 200,
+      "mpt_issuances": [],
+      "status": "success"
+     }
+    },
+    {
+     "method": "account_mptoken_issuances",
+     "params": {
+      "account": "rKJv375JEgJuuBYhcPWPeieZVFffdvTpyi",
+      "ledger_index": 108642352,
+      "api_version": 2,
+      "limit": 10
+     },
+     "clio": {
+      "account": "rKJv375JEgJuuBYhcPWPeieZVFffdvTpyi",
+      "ledger_hash": "07BCE2869AAC648C30E2867B27BC0D2C7C52FF9A6B2BEE210492AF90FF5106C8",
+      "ledger_index": 108642352,
+      "validated": true,
+      "limit": 10,
+      "mpt_issuances": [],
+      "status": "success"
+     }
+    },
+    {
+     "method": "account_mptokens",
+     "params": {
+      "account": "rKJv375JEgJuuBYhcPWPeieZVFffdvTpyi",
+      "ledger_index": 108642352,
+      "api_version": 2
+     },
+     "clio": {
+      "account": "rKJv375JEgJuuBYhcPWPeieZVFffdvTpyi",
+      "ledger_hash": "07BCE2869AAC648C30E2867B27BC0D2C7C52FF9A6B2BEE210492AF90FF5106C8",
+      "ledger_index": 108642352,
+      "validated": true,
+      "limit": 200,
+      "mptokens": [
+       {
+        "mpt_id": "8659953CEC2E93FAF41D2FBA753E8D8F63E09D1AE788C0EC2020EB65FC136728",
+        "account": "rKJv375JEgJuuBYhcPWPeieZVFffdvTpyi",
+        "mpt_issuance_id": "05FACC56561E39FA605779B829BB5974E82B40AF173D6AF3",
+        "mpt_amount": "2500",
+        "mpt_authorized": true
+       },
+       {
+        "mpt_id": "8BC5A9D33A49AE9B138BBC6965486D107A7A58C0B6158CA9B840B2FD026D871C",
+        "account": "rKJv375JEgJuuBYhcPWPeieZVFffdvTpyi",
+        "mpt_issuance_id": "05FAC88D561E39FA605779B829BB5974E82B40AF173D6AF3",
+        "mpt_amount": "5000",
+        "mpt_authorized": true
+       }
+      ],
+      "status": "success"
+     }
+    },
+    {
+     "method": "account_mptokens",
+     "params": {
+      "account": "rKJv375JEgJuuBYhcPWPeieZVFffdvTpyi",
+      "ledger_index": 108642352,
+      "api_version": 2,
+      "limit": 10
+     },
+     "clio": {
+      "account": "rKJv375JEgJuuBYhcPWPeieZVFffdvTpyi",
+      "ledger_hash": "07BCE2869AAC648C30E2867B27BC0D2C7C52FF9A6B2BEE210492AF90FF5106C8",
+      "ledger_index": 108642352,
+      "validated": true,
+      "limit": 10,
+      "mptokens": [
+       {
+        "mpt_id": "8659953CEC2E93FAF41D2FBA753E8D8F63E09D1AE788C0EC2020EB65FC136728",
+        "account": "rKJv375JEgJuuBYhcPWPeieZVFffdvTpyi",
+        "mpt_issuance_id": "05FACC56561E39FA605779B829BB5974E82B40AF173D6AF3",
+        "mpt_amount": "2500",
+        "mpt_authorized": true
+       },
+       {
+        "mpt_id": "8BC5A9D33A49AE9B138BBC6965486D107A7A58C0B6158CA9B840B2FD026D871C",
+        "account": "rKJv375JEgJuuBYhcPWPeieZVFffdvTpyi",
+        "mpt_issuance_id": "05FAC88D561E39FA605779B829BB5974E82B40AF173D6AF3",
+        "mpt_amount": "5000",
+        "mpt_authorized": true
+       }
+      ],
+      "status": "success"
+     }
+    }
+   ]
+  }
+ }
+}

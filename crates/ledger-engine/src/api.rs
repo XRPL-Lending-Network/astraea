@@ -126,6 +126,54 @@ pub(crate) fn api_version(p: &Map<String, Value>) -> Res<u32> {
     }
 }
 
+/// Whether a transaction involves the MPT issuance `id` (uppercase hex MPTID),
+/// as Clio's `referencesMptIssuance`: when it succeeded, an MPToken or
+/// MPTokenIssuance it touched belongs to the issuance; in any case, a field of
+/// the transaction itself names it (MPTokenIssuanceID, an MPT amount or asset).
+fn references_mpt(tx: &Map<String, Value>, meta: &Map<String, Value>, id: &str) -> bool {
+    let is = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case(id))
+    };
+    if meta.get("TransactionResult").and_then(Value::as_str) == Some("tesSUCCESS") {
+        let nodes = meta.get("AffectedNodes").and_then(Value::as_array);
+        for n in nodes.into_iter().flatten() {
+            let Some((kind, node)) = n.as_object().and_then(|o| o.iter().next()) else {
+                continue;
+            };
+            let fields = if kind == "CreatedNode" {
+                "NewFields"
+            } else {
+                "FinalFields"
+            };
+            let Some(f) = node.get(fields).and_then(Value::as_object) else {
+                continue;
+            };
+            match node.get("LedgerEntryType").and_then(Value::as_str) {
+                Some("MPToken") if is(f.get("MPTokenIssuanceID")) => return true,
+                Some("MPTokenIssuance") => {
+                    let seq = f.get("Sequence").and_then(Value::as_u64);
+                    let issuer = f.get("Issuer").map(account_id);
+                    if let (Some(seq), Some(Ok(issuer))) = (seq, issuer)
+                        && let Ok(seq) = u32::try_from(seq)
+                    {
+                        let mut mptid = seq.to_be_bytes().to_vec();
+                        mptid.extend_from_slice(&issuer);
+                        if hex::encode_upper(mptid) == id {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    tx.iter().any(|(k, v)| {
+        (k == "MPTokenIssuanceID" && is(Some(v)))
+            || v.as_object().is_some_and(|o| is(o.get("mpt_issuance_id")))
+    })
+}
+
 pub(crate) fn account_id(v: &Value) -> Res<[u8; 20]> {
     v.as_str()
         .and_then(decode_account)
@@ -474,6 +522,8 @@ impl Engine {
             "account_lines" => self.account_lines(p),
             "account_offers" => self.account_offers(p),
             "mpt_holders" => self.mpt_holders(p),
+            "account_mptoken_issuances" => self.account_mptoken_issuances(p),
+            "account_mptokens" => self.account_mptokens(p),
             "vault_info" => self.vault_info(p),
             "account_nfts" => self.account_nfts(p),
             "nft_buy_offers" => self.nft_buy_offers(p),
@@ -979,8 +1029,44 @@ impl Engine {
             },
         };
         let binary = as_bool(p.get("binary"));
+        // As in Clio, tx_type and mpt_issuance_id filter the page after it is
+        // read: a page can come back shorter than limit, with a marker.
+        let tx_type = match p.get("tx_type") {
+            None => None,
+            Some(Value::String(s)) if definitions().is_transaction_type(s) => {
+                Some(s.to_ascii_lowercase())
+            }
+            Some(Value::String(_)) => return Err(invalid_params("Invalid field 'tx_type'.")),
+            Some(_) => return Err(invalid_params("Invalid field 'tx_type', not string.")),
+        };
+        let mpt = match p.get("mpt_issuance_id") {
+            None => None,
+            Some(Value::String(s)) => Some(
+                hex::decode(s)
+                    .ok()
+                    .filter(|b| b.len() == 24)
+                    .map(hex::encode_upper)
+                    .ok_or_else(|| invalid_params("mpt_issuance_idMalformed"))?,
+            ),
+            Some(_) => return Err(invalid_params("mpt_issuance_idNotString")),
+        };
         let mut out = Vec::with_capacity(page.transactions.len());
         self.txs_at(&page.transactions, &mut |t, tx, meta, h| {
+            if tx_type.is_some() || mpt.is_some() {
+                let tj = xrpl_json::transaction(tx).map_err(internal)?;
+                if let Some(want) = &tx_type {
+                    let tt = tj.get("TransactionType").and_then(Value::as_str);
+                    if tt.is_some_and(|tt| !tt.eq_ignore_ascii_case(want)) {
+                        return Ok(());
+                    }
+                }
+                if let Some(id) = &mpt {
+                    let mj = xrpl_json::metadata(meta).map_err(internal)?;
+                    if !references_mpt(&tj, &mj, id) {
+                        return Ok(());
+                    }
+                }
+            }
             let mut obj = Map::new();
             if binary {
                 obj.insert(
@@ -1491,6 +1577,76 @@ fn nft_synthetic(tt: &str, tx: &Map<String, Value>, meta: &mut Map<String, Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Which transactions of an account Clio keeps for `mpt_issuance_id` and
+    /// `tx_type` (tests/fixtures/account-tx-filters.json, real mainnet history
+    /// of an MPT holder and an MPT issuer, answers of public Clio 2.8).
+    #[test]
+    fn account_tx_filters_keep_what_clio_keeps() {
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/account-tx-filters.json"),
+        )
+        .unwrap();
+        let f: Value = serde_json::from_str(&raw).unwrap();
+        let hash_of = |blob: &str| {
+            let b = hex::decode(blob).unwrap();
+            hex::encode_upper(witness_core::hash::sha512_half_prefixed(
+                witness_core::hash::HashPrefix::TransactionId,
+                &b,
+            ))
+        };
+        let mut filters = 0;
+        for case in f["cases"].as_array().unwrap() {
+            type Decoded = (String, Map<String, Value>, Map<String, Value>);
+            let txs: Vec<Decoded> = case["transactions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| {
+                    let tx = hex::decode(t["tx_blob"].as_str().unwrap()).unwrap();
+                    let meta = hex::decode(t["meta_blob"].as_str().unwrap()).unwrap();
+                    (
+                        hash_of(t["tx_blob"].as_str().unwrap()),
+                        xrpl_json::transaction(&tx).unwrap(),
+                        xrpl_json::metadata(&meta).unwrap(),
+                    )
+                })
+                .collect();
+            for flt in case["filters"].as_array().unwrap() {
+                let kept: Vec<String> = flt["kept"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|k| {
+                        let k = k.as_str().unwrap();
+                        if k.len() == 64 {
+                            k.to_owned()
+                        } else {
+                            hash_of(k)
+                        }
+                    })
+                    .collect();
+                let ours: Vec<String> = txs
+                    .iter()
+                    .filter(|(_, tx, meta)| {
+                        if let Some(id) = flt.get("mpt_issuance_id").and_then(Value::as_str) {
+                            references_mpt(tx, meta, &id.to_ascii_uppercase())
+                        } else {
+                            let want = flt["tx_type"].as_str().unwrap();
+                            tx["TransactionType"]
+                                .as_str()
+                                .is_some_and(|t| t.eq_ignore_ascii_case(want))
+                        }
+                    })
+                    .map(|(h, _, _)| h.clone())
+                    .collect();
+                assert_eq!(ours, kept, "{} {flt}", case["account"]);
+                filters += 1;
+            }
+        }
+        assert!(filters >= 8);
+    }
 
     #[test]
     fn transaction_index_read_from_the_header_matches_a_full_parse() {

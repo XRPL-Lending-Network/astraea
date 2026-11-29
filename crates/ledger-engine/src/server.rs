@@ -216,9 +216,11 @@ fn slow_down_http() -> Response {
 }
 
 /// Methods whose answer depends only on the ledger asked for.
-const FIXED_BY_LEDGER: [&str; 19] = [
+const FIXED_BY_LEDGER: [&str; 21] = [
     "account_info",
     "account_lines",
+    "account_mptoken_issuances",
+    "account_mptokens",
     "account_nfts",
     "account_objects",
     "account_offers",

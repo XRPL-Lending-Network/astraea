@@ -26,7 +26,7 @@ A successful `account_tx` covers only what `ledger_index_min` and `ledger_index_
 |---|---|
 | `ledger` | by `ledger_index` or `ledger_hash`, with `transactions`, `expand` and `binary` |
 | `tx` | by hash or by `ctid`; `binary` supported |
-| `account_tx` | full range, both directions, markers; `limit` defaults to 200, at most 1000 |
+| `account_tx` | full range, both directions, markers; `limit` defaults to 200, at most 1000. `tx_type` and `mpt_issuance_id` filter as in Clio 2.8: after the page is read, so a page can hold fewer than `limit` transactions and still carry a marker |
 | `book_changes` | by `ledger_index` or `ledger_hash`, over the full range; volumes and rates match xrpld to the last digit |
 | `nft_history` | a token's transactions over the full range, as in Clio: `limit` 1 to 100 (default 50); going forward, the marker is the position right after the last transaction returned |
 
@@ -41,6 +41,7 @@ These work over the whole range, hot and cold. Paging with markers is continuous
 | `ledger_entry` | every selector of Clio 2.8: `index`, `account_root`, `amendments`, `amm`, `bridge` with `bridge_account`, `check`, `credential`, `delegate`, `deposit_preauth` (with `authorized` or `authorized_credentials`), `did`, `directory`, `escrow`, `fee`, `hashes`, `loan`, `loan_broker`, `mpt_issuance`, `mptoken`, `nft_offer`, `nft_page`, `nunl`, `offer`, `oracle`, `payment_channel`, `permissioned_domain`, `ripple_state`, `signer_list`, `ticket`, `vault`, `xchain_owned_claim_id`, `xchain_owned_create_account_claim_id`. A hex string in any of them is the object key, and the object must be of that type. `include_deleted` returns a deleted object as it was before the deleting ledger, with `deleted_ledger_index` |
 | `ledger_data` | up to 256 objects per page in JSON, 2048 in binary |
 | `mpt_holders` | as in Clio |
+| `account_mptoken_issuances`, `account_mptokens` | as in Clio: the account's MPT issuances or balances from its owner directory, `limit` 10 to 400 (default 200, counting every entry walked), flags spelled out (`mpt_can_transfer`, `mpt_immutable_require_auth`…). `mpt_issuance_id` is the 24-byte MPTID, as in Clio 2.9; Clio 2.8 printed the issuance object's key there |
 | `vault_info` | as in Clio: the Vault by `vault_id`, or by `owner` and `seq`, with its share issuance under `shares`, at any ledger with state. Errors and their codes are Clio's. Clio ignores `ledger_hash` here and answers from its latest ledger; Astraea honours it |
 | `account_nfts` | as in Clio: `limit` counts NFT pages (20 to 400, default 100), and the marker is the key of the next page |
 | `nft_buy_offers`, `nft_sell_offers` | `limit` 50 to 500, default 250; the marker is the first offer of the next page |

@@ -113,6 +113,13 @@ impl Definitions {
         self.transaction_types.get(&code).map(String::as_str)
     }
 
+    /// Whether `name`, compared without case, is a transaction type.
+    pub fn is_transaction_type(&self, name: &str) -> bool {
+        self.transaction_types
+            .values()
+            .any(|t| t.eq_ignore_ascii_case(name))
+    }
+
     pub fn ledger_entry_type(&self, code: u16) -> Option<&str> {
         self.ledger_entry_types.get(&code).map(String::as_str)
     }
