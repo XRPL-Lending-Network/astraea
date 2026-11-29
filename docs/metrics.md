@@ -47,6 +47,11 @@ Method names a client made up are counted as `other`, so the series stay few.
 | `astraea_ingest_ledgers_total`, `_transactions_total`, `_state_changes_total` | counter | written since start |
 | `astraea_ingest_commit_seconds_total` | counter | time spent writing ledgers: root checks, state, tree, blocks |
 | `astraea_ingest_source_errors_total`, `_missing_retries_total` | counter | failed requests to the node, and retries for a ledger it does not have |
+| `astraea_ingest_unknown_findings_total` | counter | fields, transaction and object types, and result codes in written ledgers that this build's `definitions.json` does not have; each one is logged with the ledger and the transaction or object. Such a ledger is stored as it came |
+| `astraea_ingest_unknown_last_ledger` | gauge | the last written ledger with such a finding; 0 if none since start |
+| `astraea_ingest_unknown_amendments_enabled`, `_majority` | gauge | amendments in the latest Amendments object that this build does not list: enabled, and with a validator majority (enabled two weeks later unless the majority is lost). Checked every minute |
+
+Any of the last three above 0 means the network has moved past this build: see [Updating for an xrpld release](running.md#updating-for-an-xrpld-release).
 
 ## History and storage
 

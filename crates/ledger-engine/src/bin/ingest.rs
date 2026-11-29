@@ -178,7 +178,16 @@ fn commit(sink: &mut Sink, ledger: &Ledger, metrics: &Shared) -> Result<(), Stri
     let t = Instant::now();
     sink.commit(ledger)?;
     let close_time = ledger.header()?.close_time;
+    // Stored as it came; what we cannot decode yet is reported for a release.
+    let unknown = ledger_engine::unknown::scan(ledger);
+    for u in &unknown {
+        warn!("ledger {}: not known to this build: {u}", sink.last);
+    }
     let mut m = lock(metrics);
+    if !unknown.is_empty() {
+        m.unknown_findings += unknown.len() as u64;
+        m.unknown_last_ledger = sink.last;
+    }
     m.commit_seconds += t.elapsed().as_secs_f64();
     m.ledgers += 1;
     m.transactions += ledger.transactions.len() as u64;
@@ -351,6 +360,21 @@ fn update_validation_stats(confirmer: &Confirmer, metrics: &Shared) {
 
 /// The served range, the first ledgers with state and with tree history,
 /// cold history from the segment manifests, and bytes on disk by part.
+/// Amendments in the latest state that this build does not know: enabled,
+/// and with a majority.
+fn unknown_amendments(engine: &Engine) -> Result<(Vec<String>, Vec<String>), String> {
+    let Some(seq) = engine.state.last()? else {
+        return Ok(Default::default());
+    };
+    match engine
+        .state
+        .get(&ledger_engine::unknown::amendments_key(), seq)?
+    {
+        Some(object) => ledger_engine::unknown::amendments(&object),
+        None => Ok(Default::default()),
+    }
+}
+
 fn coverage(engine: &Engine) -> metrics::Coverage {
     let mut c = metrics::Coverage::default();
     if let Ok((lo, hi)) = engine.range() {
@@ -667,9 +691,28 @@ async fn run(args: Args) -> Result<(), String> {
         // What history and state the server holds, and how much disk each part takes.
         let (cov, m2) = (engine.clone(), metrics.clone());
         std::thread::spawn(move || {
+            let mut reported = (Vec::new(), Vec::new());
             loop {
                 let mut c = coverage(&cov);
+                let found = unknown_amendments(&cov);
+                if let Ok(f) = &found
+                    && *f != reported
+                {
+                    for id in &f.0 {
+                        warn!("amendment {id} is enabled and not known to this build");
+                    }
+                    for id in &f.1 {
+                        warn!(
+                            "amendment {id} has a validator majority and is not known to this build"
+                        );
+                    }
+                    reported = f.clone();
+                }
                 let mut m = lock(&m2);
+                if let Ok((enabled, majority)) = &found {
+                    m.unknown_amendments_enabled = enabled.len() as u64;
+                    m.unknown_amendments_majority = majority.len() as u64;
+                }
                 c.bytes.insert("state", m.state_bytes);
                 c.bytes.insert("hot_history", m.blocks_bytes);
                 m.coverage = c;

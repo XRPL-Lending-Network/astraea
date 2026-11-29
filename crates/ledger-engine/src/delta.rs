@@ -334,7 +334,10 @@ pub type Prev<'a> = dyn Fn(&[u8; 32]) -> Res<Option<Vec<u8>>> + 'a;
 /// Changes of ledger `seq` as a format 3 record. Returns the record and how many
 /// objects had to be stored in full.
 pub fn encode(l: &Ledger, seq: u32, prev: &Prev<'_>) -> Res<(Vec<u8>, usize)> {
-    let touched = touches(l)?;
+    // Metadata this build cannot read (a field type from a newer xrpld) gives
+    // no touches: objects are then diffed against their previous version
+    // only, or stored in full. `decode` does the same on the same ledger.
+    let touched = touches(l).unwrap_or_default();
     let mut out = (l.changes.len() as u32).to_le_bytes().to_vec();
     let mut full = 0;
     for c in &l.changes {
@@ -348,8 +351,13 @@ pub fn encode(l: &Ledger, seq: u32, prev: &Prev<'_>) -> Res<(Vec<u8>, usize)> {
         } else {
             None
         };
-        let b = base(prior.as_deref(), touched.get(&c.key), seq)?;
-        let d = diff(&b, &c.data)?;
+        // An object this build cannot read is stored in full.
+        let (b, d) = match base(prior.as_deref(), touched.get(&c.key), seq)
+            .and_then(|b| diff(&b, &c.data).map(|d| (b, d)))
+        {
+            Ok(bd) => bd,
+            Err(_) => (Vec::new(), c.data.clone()),
+        };
         let ok = d.len() < c.data.len()
             && apply(&b, &mut Cursor { b: &d, at: 0 }).is_ok_and(|x| x == c.data);
         let kind = match c.change {
@@ -372,7 +380,7 @@ pub fn encode(l: &Ledger, seq: u32, prev: &Prev<'_>) -> Res<(Vec<u8>, usize)> {
 
 /// Changes of a ledger from a format 3 record; `l` is the ledger with its transactions.
 pub fn decode(l: &Ledger, seq: u32, record: &[u8], prev: &Prev<'_>) -> Res<Vec<StateChange>> {
-    let touched = touches(l)?;
+    let touched = touches(l).unwrap_or_default();
     let mut c = Cursor { b: record, at: 0 };
     let n = c.u32()?;
     let mut out = Vec::with_capacity(n);

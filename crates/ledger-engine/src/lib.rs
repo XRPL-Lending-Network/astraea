@@ -67,6 +67,7 @@ pub mod statetree;
 pub mod subs;
 pub mod ter;
 pub mod txindex;
+pub mod unknown;
 mod varint;
 pub mod xrpl_json;
 pub mod xrpla;

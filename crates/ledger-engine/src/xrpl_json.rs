@@ -120,6 +120,11 @@ impl Definitions {
             .any(|t| t.eq_ignore_ascii_case(name))
     }
 
+    /// Whether the field (type code, field code) is in the definitions.
+    pub fn knows_field(&self, type_code: u16, field_code: u16) -> bool {
+        self.fields.contains_key(&(type_code, field_code))
+    }
+
     pub fn ledger_entry_type(&self, code: u16) -> Option<&str> {
         self.ledger_entry_types.get(&code).map(String::as_str)
     }

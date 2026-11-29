@@ -41,6 +41,13 @@ pub struct Metrics {
     /// Total seconds spent writing ledgers.
     pub commit_seconds: f64,
     pub source_errors: u64,
+    /// What the network uses that this build does not know (crate::unknown):
+    /// findings in written ledgers, the last ledger with one, and amendments
+    /// enabled or with a majority that are not in the table.
+    pub unknown_findings: u64,
+    pub unknown_last_ledger: u32,
+    pub unknown_amendments_enabled: u64,
+    pub unknown_amendments_majority: u64,
     /// Retries because the node does not have the needed ledger.
     pub missing_retries: u64,
     pub pending_ledgers: u64,
@@ -556,6 +563,30 @@ impl Metrics {
             "counter",
             "Failed requests to the node.",
             self.source_errors.to_string(),
+        );
+        put(
+            "unknown_findings_total",
+            "counter",
+            "Fields, transaction or object types and result codes in written ledgers that this build does not know; such ledgers are stored as they are.",
+            self.unknown_findings.to_string(),
+        );
+        put(
+            "unknown_last_ledger",
+            "gauge",
+            "Last written ledger with something this build does not know; 0 if none since start.",
+            self.unknown_last_ledger.to_string(),
+        );
+        put(
+            "unknown_amendments_enabled",
+            "gauge",
+            "Amendments enabled on the network that this build does not know.",
+            self.unknown_amendments_enabled.to_string(),
+        );
+        put(
+            "unknown_amendments_majority",
+            "gauge",
+            "Amendments with a validator majority (enabled in two weeks unless it is lost) that this build does not know.",
+            self.unknown_amendments_majority.to_string(),
         );
         put(
             "missing_retries_total",

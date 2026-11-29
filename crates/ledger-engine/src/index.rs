@@ -87,6 +87,14 @@ fn issuer_or_account(f: &Field<'_>, add: &mut impl FnMut(&[u8])) {
     }
 }
 
+/// The Account field of a transaction, if it can be read.
+fn sender(tx: &[u8]) -> Option<AccountId> {
+    let fs = stobject::fields(tx).ok()?;
+    stobject::find(&fs, stobject::FieldId::new(types::ACCOUNT, 1))?
+        .try_into()
+        .ok()
+}
+
 /// Index entries for a ledger.
 pub fn entries(ledger: &Ledger) -> Result<Vec<TxEntry>, String> {
     ledger
@@ -94,7 +102,17 @@ pub fn entries(ledger: &Ledger) -> Result<Vec<TxEntry>, String> {
         .iter()
         .enumerate()
         .map(|(pos, (tx, meta))| {
-            let (index, accounts) = affected_accounts(meta)?;
+            // Metadata this build cannot read (a field type from a newer
+            // xrpld) must not stop loading: the transaction is indexed by
+            // hash, under its sender, at its position in the ledger, and
+            // crate::unknown reports it.
+            let (index, accounts) = affected_accounts(meta).unwrap_or_else(|e| {
+                tracing::warn!(
+                    "transaction {}: {e}; indexed under its sender only",
+                    hex::encode_upper(tx_id(tx))
+                );
+                (pos as u32, sender(tx).into_iter().collect())
+            });
             Ok(TxEntry {
                 id: tx_id(tx),
                 pos: pos as u32,
