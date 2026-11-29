@@ -40,7 +40,7 @@ const CLIO_ONLY: [&str; 6] = [
 /// Public read methods that go to the node when asked about the current or
 /// closed ledger. Nothing else ever does; otherwise `ledger_index: "current"`
 /// would pass anything to the node, from `submit` to the admin `stop` and `log_level`.
-const CURRENT_ON_NODE: [&str; 20] = [
+const CURRENT_ON_NODE: [&str; 21] = [
     "account_channels",
     "account_currencies",
     "account_info",
@@ -52,6 +52,7 @@ const CURRENT_ON_NODE: [&str; 20] = [
     "book_changes",
     "book_offers",
     "deposit_authorized",
+    "feature",
     "gateway_balances",
     "ledger",
     "ledger_data",

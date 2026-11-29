@@ -525,6 +525,7 @@ impl Engine {
             "account_mptoken_issuances" => self.account_mptoken_issuances(p),
             "account_mptokens" => self.account_mptokens(p),
             "vault_info" => self.vault_info(p),
+            "feature" => self.feature(p),
             "account_nfts" => self.account_nfts(p),
             "nft_buy_offers" => self.nft_buy_offers(p),
             "nft_sell_offers" => self.nft_sell_offers(p),
@@ -1304,6 +1305,82 @@ impl Engine {
         m.insert("ledger_index".into(), json!(seq_l));
         m.insert("validated".into(), json!(true));
         m.insert("vault".into(), Value::Object(vault));
+        Ok(m)
+    }
+
+    /// `feature` as Clio serves it: the amendments this version knows, each
+    /// with `enabled` read from the Amendments object of the ledger and
+    /// `supported` from the table (crate::amendments). One amendment by
+    /// `feature`, its name or ID; the admin part (`vetoed`) is refused.
+    fn feature(&self, p: &Map<String, Value>) -> Res<Map<String, Value>> {
+        if p.contains_key("vetoed") {
+            return Err(rpc_err(
+                "noPermission",
+                6,
+                "The admin portion of feature API is not available through Astraea.",
+            ));
+        }
+        let wanted = match p.get("feature") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return Err(invalid_params("Invalid parameters.")),
+        };
+        let all = crate::amendments::AMENDMENTS
+            .iter()
+            .map(|(name, supported)| {
+                (
+                    hex::encode_upper(sha512_half(name.as_bytes())),
+                    *name,
+                    *supported,
+                )
+            });
+        let chosen: Vec<(String, &str, bool)> = match wanted {
+            None => all.collect(),
+            Some(w) => {
+                let one = all
+                    .filter(|(id, name, _)| *name == w || id.eq_ignore_ascii_case(w))
+                    .collect::<Vec<_>>();
+                if one.is_empty() {
+                    return Err(rpc_err("badFeature", 40, "Feature unknown or invalid."));
+                }
+                one
+            }
+        };
+        let seq = self.resolve_old_state(p)?;
+        let (_, h) = self.header(seq)?;
+        let key = keylet(b'f', &[]);
+        let enabled: Vec<String> = match self.state.get(&key, seq).map_err(internal)? {
+            Some(data) => xrpl_json::ledger_entry(&key, &data)
+                .map_err(internal)?
+                .get("Amendments")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_uppercase)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let mut features = Map::new();
+        for (id, name, supported) in chosen {
+            let on = enabled.contains(&id);
+            features.insert(
+                id,
+                json!({"name": name, "enabled": on, "supported": supported}),
+            );
+        }
+        let mut m = if wanted.is_some() {
+            features
+        } else {
+            let mut m = Map::new();
+            m.insert("features".into(), Value::Object(features));
+            m
+        };
+        m.insert("ledger_hash".into(), json!(hex::encode_upper(h.hash())));
+        m.insert("ledger_index".into(), json!(seq));
+        m.insert("validated".into(), json!(true));
         Ok(m)
     }
 

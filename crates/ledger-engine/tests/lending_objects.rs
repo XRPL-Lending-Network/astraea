@@ -232,3 +232,39 @@ fn malformed_requests_get_clio_errors() {
         );
     }
 }
+
+/// Malformed `ledger_entry` requests, selector by selector: Astraea gives the
+/// error public Clio gave (tests/fixtures/ledger-entry-errors.json), which
+/// follows from Clio's spec for the handler (src/entry_spec.rs).
+#[test]
+fn malformed_ledger_entry_requests_get_clio_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = server(dir.path(), &fixture());
+    let raw = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/ledger-entry-errors.json"),
+    )
+    .unwrap();
+    let f: Value = serde_json::from_str(&raw).unwrap();
+    let mut wrong = Vec::new();
+    let asks = f["asks"].as_array().unwrap();
+    for a in asks {
+        let mut p = a["params"].as_object().unwrap().clone();
+        p.insert("ledger_index".into(), json!(AT));
+        let clio = &a["clio"];
+        let ours = match e.handle("ledger_entry", &p) {
+            Ok(_) => json!("ok"),
+            Err(r) => json!({"error": r.error, "error_code": r.code, "error_message": r.message}),
+        };
+        if &ours != clio {
+            wrong.push(format!("{}: ours {ours}, Clio {clio}", a["params"]));
+        }
+    }
+    assert!(asks.len() > 200);
+    assert!(
+        wrong.is_empty(),
+        "{} of {}:\n{}",
+        wrong.len(),
+        asks.len(),
+        wrong.join("\n")
+    );
+}

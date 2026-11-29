@@ -1,0 +1,2376 @@
+{
+ "source": "public Clio s2.ripple.com (2.8.0), ledger_entry, api_version 2, fetched 2026-11-29",
+ "asks": [
+  {
+   "params": {
+    "ripple_state": {}
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Required field 'accounts' missing"
+   }
+  },
+  {
+   "params": {
+    "ripple_state": {
+     "accounts": [
+      "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+     ]
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "malformedAccounts"
+   }
+  },
+  {
+   "params": {
+    "ripple_state": {
+     "accounts": [
+      "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+      "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+     ],
+     "currency": "USD"
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "malformedAccounts"
+   }
+  },
+  {
+   "params": {
+    "ripple_state": {
+     "accounts": [
+      "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+      "rBad"
+     ],
+     "currency": "USD"
+    }
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "malformedAddresses"
+   }
+  },
+  {
+   "params": {
+    "ripple_state": {
+     "accounts": [
+      "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+      "rrrrrrrrrrrrrrrrrrrrBZbvji"
+     ]
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Required field 'currency' missing"
+   }
+  },
+  {
+   "params": {
+    "ripple_state": {
+     "accounts": [
+      "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+      "rrrrrrrrrrrrrrrrrrrrBZbvji"
+     ],
+     "currency": 5
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "currencyNotString"
+   }
+  },
+  {
+   "params": {
+    "ripple_state": {
+     "accounts": "x",
+     "currency": "USD"
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "malformedAccounts"
+   }
+  },
+  {
+   "params": {
+    "ripple_state": {
+     "currency": "USD"
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Required field 'accounts' missing"
+   }
+  },
+  {
+   "params": {
+    "ripple_state": {
+     "accounts": [
+      "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+      "rrrrrrrrrrrrrrrrrrrrBZbvji"
+     ],
+     "currency": ""
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "currencyIsEmpty"
+   }
+  },
+  {
+   "params": {
+    "ripple_state": {
+     "accounts": [
+      "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+      "rrrrrrrrrrrrrrrrrrrrBZbvji"
+     ],
+     "currency": "TOOLONG"
+    }
+   },
+   "clio": {
+    "error": "malformedCurrency",
+    "error_code": 5000,
+    "error_message": "malformedCurrency"
+   }
+  },
+  {
+   "params": {
+    "ripple_state": 5
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Invalid parameters."
+   }
+  },
+  {
+   "params": {
+    "ripple_state": true
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Invalid parameters."
+   }
+  },
+  {
+   "params": {
+    "ripple_state": "zz"
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Invalid parameters."
+   }
+  },
+  {
+   "params": {
+    "escrow": {}
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Required field 'owner' missing"
+   }
+  },
+  {
+   "params": {
+    "escrow": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Required field 'seq' missing"
+   }
+  },
+  {
+   "params": {
+    "escrow": {
+     "seq": 1
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Required field 'owner' missing"
+   }
+  },
+  {
+   "params": {
+    "escrow": {
+     "owner": "rBad",
+     "seq": 1
+    }
+   },
+   "clio": {
+    "error": "malformedOwner",
+    "error_code": 5002,
+    "error_message": "Malformed owner."
+   }
+  },
+  {
+   "params": {
+    "escrow": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "seq": "x"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "escrow": {
+     "owner": 5,
+     "seq": 1
+    }
+   },
+   "clio": {
+    "error": "malformedOwner",
+    "error_code": 5002,
+    "error_message": "Malformed owner."
+   }
+  },
+  {
+   "params": {
+    "escrow": 5
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Invalid parameters."
+   }
+  },
+  {
+   "params": {
+    "escrow": true
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Invalid parameters."
+   }
+  },
+  {
+   "params": {
+    "escrow": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "offer": {}
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Required field 'account' missing"
+   }
+  },
+  {
+   "params": {
+    "offer": {
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Required field 'seq' missing"
+   }
+  },
+  {
+   "params": {
+    "offer": {
+     "seq": 1
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Required field 'account' missing"
+   }
+  },
+  {
+   "params": {
+    "offer": {
+     "account": "rBad",
+     "seq": 1
+    }
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "Malformed address."
+   }
+  },
+  {
+   "params": {
+    "offer": {
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "seq": "x"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "offer": 5
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Invalid parameters."
+   }
+  },
+  {
+   "params": {
+    "offer": true
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Invalid parameters."
+   }
+  },
+  {
+   "params": {
+    "offer": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "check": {
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "check": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "check": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "check": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "payment_channel": {
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "payment_channel": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "payment_channel": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "payment_channel": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "ticket": {}
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Required field 'account' missing"
+   }
+  },
+  {
+   "params": {
+    "ticket": {
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Required field 'ticket_seq' missing"
+   }
+  },
+  {
+   "params": {
+    "ticket": {
+     "ticket_seq": 1
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Required field 'account' missing"
+   }
+  },
+  {
+   "params": {
+    "ticket": {
+     "account": "rBad",
+     "ticket_seq": 1
+    }
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "Malformed address."
+   }
+  },
+  {
+   "params": {
+    "ticket": {
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "ticket_seq": "x"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "ticket": 5
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Invalid parameters."
+   }
+  },
+  {
+   "params": {
+    "ticket": true
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Invalid parameters."
+   }
+  },
+  {
+   "params": {
+    "ticket": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "deposit_preauth": {}
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Required field 'owner' missing"
+   }
+  },
+  {
+   "params": {
+    "deposit_preauth": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Must have one of authorized or authorized_credentials."
+   }
+  },
+  {
+   "params": {
+    "deposit_preauth": {
+     "authorized": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Required field 'owner' missing"
+   }
+  },
+  {
+   "params": {
+    "deposit_preauth": {
+     "owner": "rBad",
+     "authorized": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "malformedOwner",
+    "error_code": 5002,
+    "error_message": "Malformed owner."
+   }
+  },
+  {
+   "params": {
+    "deposit_preauth": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "authorized": "rBad"
+    }
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "Malformed address."
+   }
+  },
+  {
+   "params": {
+    "deposit_preauth": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "authorized": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "authorized_credentials": []
+    }
+   },
+   "clio": {
+    "error": "malformedAuthorizedCredentials",
+    "error_code": 5008,
+    "error_message": "Requires at least one element in authorized_credentials array."
+   }
+  },
+  {
+   "params": {
+    "deposit_preauth": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "authorized_credentials": "x"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "authorized_credentials not array"
+   }
+  },
+  {
+   "params": {
+    "deposit_preauth": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "authorized_credentials": [
+      5
+     ]
+    }
+   },
+   "clio": {
+    "error": "malformedAuthorizedCredentials",
+    "error_code": 5008,
+    "error_message": "authorized_credentials elements in array are not objects."
+   }
+  },
+  {
+   "params": {
+    "deposit_preauth": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "authorized_credentials": [
+      {}
+     ]
+    }
+   },
+   "clio": {
+    "error": "malformedAuthorizedCredentials",
+    "error_code": 5008,
+    "error_message": "Field 'Issuer' is required but missing."
+   }
+  },
+  {
+   "params": {
+    "deposit_preauth": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "authorized_credentials": [
+      {
+       "issuer": "rBad"
+      }
+     ]
+    }
+   },
+   "clio": {
+    "error": "malformedAuthorizedCredentials",
+    "error_code": 5008,
+    "error_message": "issuer NotString"
+   }
+  },
+  {
+   "params": {
+    "deposit_preauth": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "authorized_credentials": [
+      {
+       "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+      }
+     ]
+    }
+   },
+   "clio": {
+    "error": "malformedAuthorizedCredentials",
+    "error_code": 5008,
+    "error_message": "Field 'CredentialType' is required but missing."
+   }
+  },
+  {
+   "params": {
+    "deposit_preauth": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "authorized_credentials": [
+      {
+       "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+       "credential_type": "zz"
+      }
+     ]
+    }
+   },
+   "clio": {
+    "error": "malformedAuthorizedCredentials",
+    "error_code": 5008,
+    "error_message": "credential_type NotHexString"
+   }
+  },
+  {
+   "params": {
+    "deposit_preauth": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "authorized_credentials": [
+      {
+       "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+       "credential_type": "AB"
+      },
+      {
+       "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+       "credential_type": "AB"
+      },
+      {
+       "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+       "credential_type": "AB"
+      },
+      {
+       "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+       "credential_type": "AB"
+      },
+      {
+       "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+       "credential_type": "AB"
+      },
+      {
+       "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+       "credential_type": "AB"
+      },
+      {
+       "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+       "credential_type": "AB"
+      },
+      {
+       "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+       "credential_type": "AB"
+      },
+      {
+       "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+       "credential_type": "AB"
+      }
+     ]
+    }
+   },
+   "clio": {
+    "error": "malformedAuthorizedCredentials",
+    "error_code": 5008,
+    "error_message": "Max 8 number of credentials in authorized_credentials array"
+   }
+  },
+  {
+   "params": {
+    "deposit_preauth": 5
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Invalid parameters."
+   }
+  },
+  {
+   "params": {
+    "deposit_preauth": true
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Invalid parameters."
+   }
+  },
+  {
+   "params": {
+    "deposit_preauth": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "directory": {}
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "missingOwnerOrDirRoot"
+   }
+  },
+  {
+   "params": {
+    "directory": {
+     "owner": "rBad"
+    }
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "Malformed address."
+   }
+  },
+  {
+   "params": {
+    "directory": {
+     "dir_root": "zz"
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "dir_rootMalformed"
+   }
+  },
+  {
+   "params": {
+    "directory": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "dir_root": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "mayNotSpecifyBothDirRootAndOwner"
+   }
+  },
+  {
+   "params": {
+    "directory": {
+     "sub_index": 1
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "missingOwnerOrDirRoot"
+   }
+  },
+  {
+   "params": {
+    "directory": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "sub_index": "x"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "directory": 5
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Invalid parameters."
+   }
+  },
+  {
+   "params": {
+    "directory": true
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Invalid parameters."
+   }
+  },
+  {
+   "params": {
+    "directory": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "amm": {}
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "amm": {
+     "asset": {
+      "currency": "XRP"
+     }
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "amm": {
+     "asset": {
+      "currency": "XRP"
+     },
+     "asset2": {
+      "currency": "USD"
+     }
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "amm": {
+     "asset": "x",
+     "asset2": "y"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "amm": {
+     "asset": {
+      "currency": "XRP",
+      "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+     },
+     "asset2": {
+      "currency": "USD",
+      "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+     }
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "amm": {
+     "asset": {
+      "currency": "XRP"
+     },
+     "asset2": {
+      "currency": "USD",
+      "issuer": "rBad"
+     }
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "amm": {
+     "asset": {
+      "currency": "XRP"
+     },
+     "asset2": 5
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "amm": 5
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Invalid parameters."
+   }
+  },
+  {
+   "params": {
+    "amm": true
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Invalid parameters."
+   }
+  },
+  {
+   "params": {
+    "amm": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "nft_page": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "nft_page": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "nft_page": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "nft_page": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "did": {
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "didNotString"
+   }
+  },
+  {
+   "params": {
+    "did": "rBad"
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "Malformed address."
+   }
+  },
+  {
+   "params": {
+    "did": ""
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "Malformed address."
+   }
+  },
+  {
+   "params": {
+    "did": 5
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "didNotString"
+   }
+  },
+  {
+   "params": {
+    "did": true
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "didNotString"
+   }
+  },
+  {
+   "params": {
+    "did": "zz"
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "Malformed address."
+   }
+  },
+  {
+   "params": {
+    "oracle": {}
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "oracle": {
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "oracle": {
+     "oracle_document_id": 1
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "oracle": {
+     "account": "rBad",
+     "oracle_document_id": 1
+    }
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "Malformed address."
+   }
+  },
+  {
+   "params": {
+    "oracle": {
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "oracle_document_id": "x"
+    }
+   },
+   "clio": {
+    "error": "malformedDocumentID",
+    "error_code": 5007,
+    "error_message": "Malformed oracle_document_id."
+   }
+  },
+  {
+   "params": {
+    "oracle": {
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "oracle_document_id": -1
+    }
+   },
+   "clio": {
+    "error": "malformedDocumentID",
+    "error_code": 5007,
+    "error_message": "Malformed oracle_document_id."
+   }
+  },
+  {
+   "params": {
+    "oracle": {
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "oracle_document_id": "12"
+    }
+   },
+   "clio": {
+    "error": "entryNotFound",
+    "error_code": 98,
+    "error_message": "Entry not found."
+   }
+  },
+  {
+   "params": {
+    "oracle": {
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "oracle_document_id": "1x"
+    }
+   },
+   "clio": {
+    "error": "entryNotFound",
+    "error_code": 98,
+    "error_message": "Entry not found."
+   }
+  },
+  {
+   "params": {
+    "oracle": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "oracle": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "oracle": "zz"
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "Malformed address."
+   }
+  },
+  {
+   "params": {
+    "credential": {}
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "credential": {
+     "subject": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "credential": {
+     "subject": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "credential_type": "AB"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "credential": {
+     "subject": "rBad",
+     "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "credential_type": "AB"
+    }
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "Malformed address."
+   }
+  },
+  {
+   "params": {
+    "credential": {
+     "subject": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "credential_type": 5
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "credential": {
+     "subject": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "credential_type": "zz"
+    }
+   },
+   "clio": {
+    "error": "malformedAuthorizedCredentials",
+    "error_code": 5008,
+    "error_message": "credential_type NotHexString"
+   }
+  },
+  {
+   "params": {
+    "credential": {
+     "subject": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "credential_type": ""
+    }
+   },
+   "clio": {
+    "error": "malformedAuthorizedCredentials",
+    "error_code": 5008,
+    "error_message": "credential_type is empty"
+   }
+  },
+  {
+   "params": {
+    "credential": {
+     "subject": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "issuer": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "credential_type": "ABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABABAB"
+    }
+   },
+   "clio": {
+    "error": "malformedAuthorizedCredentials",
+    "error_code": 5008,
+    "error_message": "credential_type greater than max length"
+   }
+  },
+  {
+   "params": {
+    "credential": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "credential": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "credential": "zz"
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "Malformed address."
+   }
+  },
+  {
+   "params": {
+    "mptoken": {}
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "mptoken": {
+     "mpt_issuance_id": "000000000000000000000000000000000000000000000000"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "mptoken": {
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "mptoken": {
+     "mpt_issuance_id": "zz",
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "mptoken": {
+     "mpt_issuance_id": "000000000000000000000000000000000000000000000000",
+     "account": "rBad"
+    }
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "Malformed address."
+   }
+  },
+  {
+   "params": {
+    "mptoken": {
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "mpt_issuance_id": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "mptoken": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "mptoken": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "mptoken": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "permissioned_domain": {}
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "permissioned_domain": {
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "permissioned_domain": {
+     "seq": 1
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "permissioned_domain": {
+     "account": "rBad",
+     "seq": 1
+    }
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "Malformed address."
+   }
+  },
+  {
+   "params": {
+    "permissioned_domain": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "permissioned_domain": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "permissioned_domain": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "vault": {}
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "vault": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "vault": {
+     "seq": 1
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "vault": {
+     "owner": "rBad",
+     "seq": 1
+    }
+   },
+   "clio": {
+    "error": "malformedOwner",
+    "error_code": 5002,
+    "error_message": "Malformed owner."
+   }
+  },
+  {
+   "params": {
+    "vault": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+     "seq": -1
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "vault": {
+     "owner": 5,
+     "seq": 1
+    }
+   },
+   "clio": {
+    "error": "malformedOwner",
+    "error_code": 5002,
+    "error_message": "Malformed owner."
+   }
+  },
+  {
+   "params": {
+    "vault": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "vault": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "vault": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "loan_broker": {}
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "loan_broker": {
+     "owner": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "loan_broker": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "loan_broker": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "loan_broker": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "loan": {}
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "loan": {
+     "loan_broker_id": "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "loan": {
+     "loan_seq": 1
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "loan": {
+     "loan_broker_id": "zz",
+     "loan_seq": 1
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "loan": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "loan": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "loan": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "delegate": {}
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "delegate": {
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "delegate": {
+     "authorize": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "delegate": {
+     "account": "rBad",
+     "authorize": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "Malformed address."
+   }
+  },
+  {
+   "params": {
+    "delegate": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "delegate": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "delegate": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "bridge": {}
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "bridge": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "bridge": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "bridge": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "xchain_owned_claim_id": {}
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "xchain_owned_claim_id": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "xchain_owned_claim_id": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "xchain_owned_claim_id": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "xchain_owned_create_account_claim_id": {}
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "xchain_owned_create_account_claim_id": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "xchain_owned_create_account_claim_id": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "xchain_owned_create_account_claim_id": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "signer_list": {
+     "account": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
+    }
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "signer_list": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "signer_list": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "signer_list": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "account_root": "rrrrrrrrrrrrrrrrrrrrrhoLvTp"
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "Malformed address."
+   }
+  },
+  {
+   "params": {
+    "account_root": 5
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "account_rootNotString"
+   }
+  },
+  {
+   "params": {
+    "account_root": true
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "account_rootNotString"
+   }
+  },
+  {
+   "params": {
+    "account_root": "zz"
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "Malformed address."
+   }
+  },
+  {
+   "params": {
+    "index": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "index": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "index": "00000000000000000000000000000000000000000000000000000000000000"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "index": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "index": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "index": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "mpt_issuance": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "mpt_issuance": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "mpt_issuance": "0000000000000000000000000000000000000000000000000000000000000000"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "mpt_issuance": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "mpt_issuance": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "mpt_issuance": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "nft_offer": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "nft_offer": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "nft_offer": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "nft_offer": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "amendments": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "amendments": "00000000000000000000000000000000000000000000000000000000000000"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "amendments": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "amendments": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "amendments": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "fee": {}
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "fee": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "fee": true
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "fee": "zz"
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "account_root": "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh",
+    "check": 5
+   },
+   "clio": {
+    "error": "malformedRequest",
+    "error_code": 5001,
+    "error_message": "Malformed request."
+   }
+  },
+  {
+   "params": {
+    "index": "0000000000000000000000000000000000000000000000000000000000000000",
+    "escrow": {}
+   },
+   "clio": {
+    "error": "invalidParams",
+    "error_code": 31,
+    "error_message": "Required field 'owner' missing"
+   }
+  },
+  {
+   "params": {
+    "did": 5,
+    "account_root": "rBad"
+   },
+   "clio": {
+    "error": "malformedAddress",
+    "error_code": 5003,
+    "error_message": "Malformed address."
+   }
+  }
+ ]
+}

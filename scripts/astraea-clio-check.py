@@ -25,6 +25,7 @@ seed, so a run can be repeated.
 import argparse
 import collections
 import datetime
+import hashlib
 import json
 import random
 import re
@@ -39,11 +40,25 @@ UNFUNDED = "rrrrrrrrrrrrrrrrrrrrBZbvji"
 # Fields that describe the server, not the data.
 NOTES = {"warnings", "warning", "status"}
 
-# Documented differences: (method, path pattern, reason). A difference whose
-# path matches is KNOWN, not DIFF.
+def amendment_id(name):
+    return hashlib.sha512(name.encode()).hexdigest()[:64].upper()
+
+
+# Documented differences: (method, path pattern, reason[, pattern for Clio's
+# value]). A difference whose path (and Clio's value) matches is KNOWN, not DIFF.
 KNOWN = [
     ("account_mptoken_issuances", r"\.mpt_issuances\[\d+\]\.mpt_issuance_id$",
      "Clio 2.8 prints the issuance object's key here; Clio 2.9 and Astraea print the 24-byte MPTID"),
+    ("feature", r"^(\.features)?\.(%s)$" % "|".join(map(amendment_id, ["fixBatchV1_2", "fixCleanup3_4_0"])),
+     "Astraea knows the amendments of xrpld 3.4.1; Clio 2.8 was built with an older libxrpl"),
+    ("feature", r"^(\.features)?\.%s\.supported$" % amendment_id("LendingProtocolV1_1"),
+     "xrpld 3.4.1 supports LendingProtocolV1_1; the libxrpl of Clio 2.8 does not"),
+    # Asked for one of those by name, Clio 2.8 answers badFeature and Astraea
+    # answers with the amendment and the ledger.
+    ("feature", r"^\.(error|error_code|error_message|ledger_hash|ledger_index|validated)$",
+     "Clio 2.8 does not know amendments newer than its libxrpl",
+     r"^(badFeature|40|Feature unknown or invalid\.|null)$"),
+    ("feature", r"^\.error_message$", "each server names itself", r"through Clio\.$"),
 ]
 
 # account_objects type filters and the ledger entry types they select.
@@ -137,9 +152,10 @@ def diff(a, b, path=""):
     return [] if a == b else [(path, "value", a, b)]
 
 
-def known(method, path):
-    for m, pattern, reason in KNOWN:
-        if m == method and re.search(pattern, path):
+def known(method, path, clio=None):
+    for m, pattern, reason, *value in KNOWN:
+        if m == method and re.search(pattern, path) and (
+                not value or re.search(value[0], json.dumps(clio).strip('"'))):
             return reason
     return None
 
@@ -282,6 +298,10 @@ def build(rng, ours, groups, lo, hi, floor):
                 if kind == "Vault":
                     cases.append(("vault_info", {"vault_id": idx, "ledger_index": s}))
         s = at(hi)
+        cases.append(("feature", {"ledger_index": s}))
+        for name in ("AMM", "fixBatchV1_2", "SingleAssetVault", "NonFungibleTokensV1"):
+            cases.append(("feature", {"feature": name, "ledger_index": s}))
+        cases.append(("feature", {"feature": amendment_id("PermissionedDEX"), "ledger_index": s}))
         cases.append(("ledger_data", {"ledger_index": s, "limit": 20}))
         cases.append(("ledger_data", {"ledger_index": s, "limit": 5, "binary": True}))
         cases.append(("ledger_data", {"ledger_index": s, "limit": 10, "type": "offer"}))
@@ -330,6 +350,9 @@ def build(rng, ours, groups, lo, hi, floor):
                 ("ledger_entry", {"account_root": 5, "ledger_index": s}),
                 ("ledger_entry", {"offer": {"account": GENESIS, "seq": 1}, "ledger_index": s}),
                 ("ledger_data", {"ledger_index": s, "type": "notatype"}),
+                ("feature", {"feature": "amm", "ledger_index": s}),
+                ("feature", {"feature": 5, "ledger_index": s}),
+                ("feature", {"vetoed": True, "ledger_index": s}),
                 ("ledger_data", {"ledger_index": s, "marker": "zz"}),
                 ("account_mptokens", {"account": "rBadAddress", "ledger_index": s}),
                 ("account_mptoken_issuances", {"account": UNFUNDED, "ledger_index": s}),
@@ -383,12 +406,12 @@ def main():
             print(f"ERR   {method} {short(params, 140)}\n      {e}", flush=True)
             continue
         found = diff(norm(a), norm(c))
-        real = [d for d in found if not known(method, d[0])]
+        real = [d for d in found if not known(method, d[0], d[3])]
         outcome = "DIFF" if real else "KNOWN" if found else "OK"
         rec["outcome"] = outcome
         if found:
             rec["differences"] = [{"path": p, "kind": k, "astraea": x, "clio": y,
-                                   "known": known(method, p)} for p, k, x, y in found]
+                                   "known": known(method, p, y)} for p, k, x, y in found]
         if real:
             rec["astraea"], rec["clio"] = a, c
         tally[method][outcome] += 1
@@ -412,7 +435,7 @@ def main():
         total.update(t)
         print(f"{method:<28}{t['OK']:>6}{t['KNOWN']:>7}{t['DIFF']:>6}{t['ERR']:>6}")
     print(f"{'all':<28}{total['OK']:>6}{total['KNOWN']:>7}{total['DIFF']:>6}{total['ERR']:>6}")
-    for m, _, reason in KNOWN:
+    for m, _, reason, *_ in KNOWN:
         if tally[m]["KNOWN"]:
             print(f"KNOWN {m}: {reason}")
     if ARGS.report:

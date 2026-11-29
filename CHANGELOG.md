@@ -8,6 +8,8 @@
 - `account_tx` takes `tx_type` and `mpt_issuance_id` filters, as in Clio 2.8: a transaction stays if it touched an MPToken or MPTokenIssuance of that issuance, or names it in its own fields. A test on the mainnet history of an MPT holder and an issuer keeps the same transactions as public Clio.
 - `scripts/astraea-clio-check.py` checks a running Astraea against a local or public Clio with one command: requests built from random ledgers for every Clio method Astraea serves, in both API versions, JSON and binary, with filters, second pages and malformed requests, compared in full, with a report and an exit code. [Running](docs/running.md#comparing-with-clio) describes it.
 - `tx` with a `transaction` that is not a hash now answers `invalidParams` (`transactionMalformed`, or `transactionNotString`) instead of `notImpl`, and `ledger_entry` with a malformed `account_root` answers `malformedAddress` (or `account_rootNotString`) instead of `malformedRequest`, as Clio does. The check above found both.
+- `feature` answers as in Clio, which serves it itself: the amendments of xrpld 3.4.1 and nine dropped ones, with `enabled` read from the Amendments object of the ledger asked. Before, it was an unknown method. A test checks it against public Clio on the mainnet Amendments object.
+- `ledger_entry` checks its params as Clio 2.8 does, field by field with Clio's validators, so a malformed selector gets Clio's error and message (`Required field 'seq' missing`, `malformedOwner`, `malformedAccounts`, `dir_rootMalformed`…) instead of a general `malformedRequest`. A test checks 205 malformed requests, every selector, against public Clio.
 
 ## 0.5.5
 

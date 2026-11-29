@@ -34,6 +34,7 @@
 //! the header, otherwise the ledger is not written. Whether the header itself
 //! was validated by the network is up to the Proof Engine (witness-core: quorum of validations).
 
+pub mod amendments;
 pub mod api;
 pub mod blocks;
 pub mod bookchanges;
@@ -45,6 +46,7 @@ pub mod coldstate;
 pub mod coldversions;
 pub mod confirm;
 pub mod delta;
+mod entry_spec;
 pub mod forward;
 pub mod guard;
 pub mod history;

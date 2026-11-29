@@ -96,6 +96,11 @@ fn hex_bytes<const N: usize>(v: Option<&Value>) -> Res<[u8; N]> {
 /// currency with one.
 type Issue = ([u8; 20], [u8; 20]);
 
+/// Whether an issue object is one Clio's `parseIssue` accepts.
+pub(crate) fn issue_ok(o: &Map<String, Value>) -> bool {
+    issue(Some(&Value::Object(o.clone()))).is_ok()
+}
+
 fn issue(v: Option<&Value>) -> Res<Issue> {
     let o = v.and_then(Value::as_object).ok_or_else(malformed)?;
     let currency = o
@@ -222,6 +227,8 @@ fn preauth_credentials_key(owner: &[u8; 20], v: &Value) -> Res<[u8; 32]> {
 }
 
 pub(crate) fn entry_key(p: &Map<String, Value>) -> Res<EntryKey> {
+    // Clio checks every field first; what passes is well formed.
+    crate::entry_spec::check(p)?;
     let obj_or_index = |v: &Value, what: &'static str, f: KeyFn<'_>| -> Res<EntryKey> {
         match v {
             Value::String(_) => Ok((
@@ -342,7 +349,10 @@ pub(crate) fn entry_key(p: &Map<String, Value>) -> Res<EntryKey> {
         return match v {
             Value::Object(o) => {
                 let root = match (o.get("owner"), o.get("dir_root")) {
-                    (Some(_), Some(_)) | (None, None) => return Err(malformed()),
+                    (Some(_), Some(_)) => {
+                        return Err(invalid_params("mayNotSpecifyBothDirRootAndOwner"));
+                    }
+                    (None, None) => return Err(invalid_params("missingOwnerOrDirRoot")),
                     (Some(owner), None) => {
                         keylet(b'O', &[&account_id(owner).map_err(|_| malformed())?])
                     }
@@ -405,7 +415,11 @@ pub(crate) fn entry_key(p: &Map<String, Value>) -> Res<EntryKey> {
         let o = v.as_object().ok_or_else(malformed)?;
         let a = account_field(o, "account", malformed_address)?;
         let id = o.get("oracle_document_id").ok_or_else(malformed)?;
-        let id = as_u32(id).ok_or_else(malformed_document_id)?;
+        let id = match id {
+            Value::String(s) => crate::entry_spec::leading_u32(s),
+            v => as_u32(v),
+        }
+        .ok_or_else(malformed_document_id)?;
         return Ok((keylet(b'R', &[&a, &id.to_be_bytes()]), Some("Oracle")));
     }
     if let Some(v) = p.get("credential") {
@@ -631,9 +645,18 @@ mod tests {
             ),
             "malformedAuthorizedCredentials"
         );
+        // Clio checks the list before it sees that both are given.
         assert_eq!(
             error(
                 json!({"deposit_preauth": {"owner": A, "authorized": B, "authorized_credentials": []}})
+            ),
+            "malformedAuthorizedCredentials"
+        );
+        assert_eq!(
+            error(
+                json!({"deposit_preauth": {"owner": A, "authorized": B, "authorized_credentials": [
+                    {"issuer": B, "credential_type": "4B"},
+                ]}})
             ),
             "malformedRequest"
         );
