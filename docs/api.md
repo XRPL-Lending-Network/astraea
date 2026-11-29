@@ -1,6 +1,6 @@
 # API
 
-Astraea serves JSON-RPC over HTTP `POST /` and WebSocket on the same address, like Clio and rippled. Requests and responses follow Clio 2.x, including error tokens and codes, so existing client libraries work unchanged. Both API versions 1 and 2 are accepted (`api_version`), and version 2 is the default.
+Astraea serves JSON-RPC over HTTP `POST /` and WebSocket on the same address, like Clio and rippled. Requests and responses follow Clio 2.x, including error tokens and codes, so existing client libraries work unchanged. Both API versions 1 and 2 are accepted (`api_version`), and version 2 is the default; Clio and xrpld default to version 1, so a client that relies on version 1 shapes, such as `ledger_index` as a string in a ledger header, should send `api_version: 1`.
 
 Every response carries a warning that Astraea serves validated data only:
 

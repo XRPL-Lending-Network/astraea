@@ -3,6 +3,7 @@
 ## 0.6.0
 
 - Batch transactions (XLS-56), enabled on mainnet with BatchV1_1 and fixBatchV1_2, were already stored, indexed and answered like Clio: `tx`, `account_tx`, `ledger` and `proof_tx`, for the Batch and for each inner transaction. A test now pins this down on two real mainnet Batches and three of their inner transactions, against the answers of public Clio. Before the test, 268 answers on 29 random ledgers since mid-October, hot and cold, matched public Clio, and `witness-verify evidence` accepted a `proof_tx` package for an inner transaction.
+- Vaults, loan brokers and loans (XLS-65, XLS-66), with the fields of closed vaults from LendingProtocolV1_1, are answered like Clio 2.8 in `account_objects` (each `type` and `deletion_blockers_only`) and `ledger_entry` (by `vault`, `loan_broker` and `loan` selectors, by index, in binary, and the errors). A test checks 26 answers against public Clio on a real devnet loan broker, its vault and a loan, and decodes the LoanSet, LoanBrokerSet, VaultCreate and VaultDeposit that made them, including the LoanSet's `CounterpartySignature`. On mainnet, `Delegate` and `Credential` objects matched public Clio in `ledger_entry` and `account_objects`. As in Clio, a `Loan` blocks deleting the borrower's account and a `Vault` doesn't; xrpld's own list has it the other way round.
 
 ## 0.5.5
 
