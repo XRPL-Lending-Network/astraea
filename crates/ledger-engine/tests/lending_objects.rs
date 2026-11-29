@@ -154,3 +154,81 @@ fn lending_transactions_decode_like_clio() {
     }
     assert!(counterparty);
 }
+
+/// Malformed requests the Clio check found answered differently; the errors
+/// are what public Clio (s2.ripple.com) gave on 2026-11-29.
+#[test]
+fn malformed_requests_get_clio_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = server(dir.path(), &fixture());
+    let asks = [
+        (
+            "tx",
+            json!({"transaction": "nothex"}),
+            "invalidParams",
+            31,
+            "transactionMalformed",
+        ),
+        (
+            "tx",
+            json!({"transaction": "00".repeat(31)}),
+            "invalidParams",
+            31,
+            "transactionMalformed",
+        ),
+        (
+            "tx",
+            json!({"transaction": ""}),
+            "invalidParams",
+            31,
+            "transactionMalformed",
+        ),
+        (
+            "tx",
+            json!({"transaction": 5}),
+            "invalidParams",
+            31,
+            "transactionNotString",
+        ),
+        (
+            "ledger_entry",
+            json!({"account_root": "rBadAddress"}),
+            "malformedAddress",
+            5003,
+            "Malformed address.",
+        ),
+        (
+            "ledger_entry",
+            json!({"account_root": ""}),
+            "malformedAddress",
+            5003,
+            "Malformed address.",
+        ),
+        (
+            "ledger_entry",
+            json!({"account_root": "00".repeat(32)}),
+            "malformedAddress",
+            5003,
+            "Malformed address.",
+        ),
+        (
+            "ledger_entry",
+            json!({"account_root": 5}),
+            "invalidParams",
+            31,
+            "account_rootNotString",
+        ),
+    ];
+    for (method, params, error, code, message) in asks {
+        let mut p = params.as_object().unwrap().clone();
+        if method == "ledger_entry" {
+            p.insert("ledger_index".into(), json!(AT));
+        }
+        let r = e.handle(method, &p).unwrap_err();
+        assert_eq!(
+            (r.error, r.code, r.message.as_str()),
+            (error, code, message),
+            "{method} {p:?}"
+        );
+    }
+}

@@ -154,7 +154,19 @@ A chunk of recent mainnet history (2 to 4 million transactions) takes 15 to 30 m
 
 ## Comparing with Clio
 
-`scripts/` has the tools used to check Astraea against a running Clio:
+One command checks a running Astraea against a Clio, local or public:
+
+```sh
+python3 -I scripts/astraea-clio-check.py --astraea http://127.0.0.1:51300     --clio https://s2.ripple.com:51234 --report check.json
+```
+
+It picks random ledgers in the range both servers hold, half of them recent, and builds requests from what they contain: the ledgers themselves, one transaction of each type and some random ones, the accounts, objects, NFTs and MPT issuances they touch. Every Clio method Astraea serves is asked, in API versions 1 and 2, JSON and binary, with filters, a second page through the marker Clio returned, and a set of malformed requests whose errors must match too. State methods are asked at ledgers where Astraea has state, which the script finds by probing. A request that does not name an API version names 2, because the two servers have different defaults.
+
+Each answer is `OK`, `DIFF`, `KNOWN` or `ERR`. `KNOWN` is a difference listed in the script's `KNOWN` table with its reason, for example Clio 2.8 printing the issuance object's key as `mpt_issuance_id`. `ERR` means a server did not answer after retries. The script prints each difference with its path, a table by method, and exits with 0 only when there is no `DIFF` and no `ERR`. The report holds every request, both answers for each `DIFF`, and the seed: `--seed` repeats a run. A public Clio gets 0.4 s between requests (`--pace`), so a default run of 8 ledgers, about 900 requests, takes about 15 minutes; `--ledgers` and `--only history,state,errors` make it shorter or longer.
+
+Run it after every upgrade of Astraea or xrpld, and before a release.
+
+The older scripts in `scripts/` cover what the check does not:
 
 - `astraea-client-replay.py` replays recorded client requests against both servers and compares the answers;
 - `astraea-cold-compare.py` samples ledgers, transactions and account history across a range;

@@ -244,8 +244,11 @@ pub(crate) fn entry_key(p: &Map<String, Value>) -> Res<EntryKey> {
         return Ok((hash256(v, "ledgerIndex").map_err(|_| malformed())?, None));
     }
     if let Some(v) = p.get("account_root") {
+        if !v.is_string() {
+            return Err(invalid_params("account_rootNotString"));
+        }
         return Ok((
-            keylet(b'a', &[&account_id(v).map_err(|_| malformed())?]),
+            keylet(b'a', &[&account_id(v).map_err(|_| malformed_address())?]),
             Some("AccountRoot"),
         ));
     }

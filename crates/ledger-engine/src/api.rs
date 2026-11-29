@@ -732,11 +732,14 @@ impl Engine {
         let (seq, pos) = match (p.get("transaction"), p.get("ctid")) {
             (Some(_), Some(_)) | (None, None) => return Err(invalid_params("Invalid parameters.")),
             (Some(t), None) => {
+                // Clio's errors for a hash that is not one.
                 let id = t
                     .as_str()
-                    .and_then(|s| hex::decode(s).ok())
+                    .ok_or_else(|| invalid_params("transactionNotString"))?;
+                let id = hex::decode(id)
+                    .ok()
                     .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                    .ok_or_else(|| rpc_err("notImpl", 74, "Not implemented."))?;
+                    .ok_or_else(|| invalid_params("transactionMalformed"))?;
                 match self.state.tx_location(&id).map_err(internal)? {
                     Some(at) => at,
                     None => self
