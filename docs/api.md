@@ -99,6 +99,16 @@ Nothing else is forwarded, whatever its parameters say, and admin methods return
 - One subscribe can name at most 10,000 accounts.
 - A session that falls 1500 messages behind is disconnected, like Clio's `ws_max_sending_queue_size`.
 
+## Lending dashboards
+
+A service that shows vaults, loan brokers and loans (a dashboard, an explorer, a risk monitor) needs the same few requests, and Astraea answers each of them as Clio does: `vault_info` for a vault with its share issuance, `ledger_entry` by `index` for a `LoanBroker` or a `Loan`, `account_objects` with `type` `vault`, `loan_broker` or `loan` for one owner, `ledger` with `transactions` and `expand` for the changes in a ledger, and `feature` to tell whether `SingleAssetVault` and `LendingProtocol` are enabled. The `lending` group of the Clio check sends them in these shapes ([running.md](running.md#comparing-with-clio)).
+
+The one request that does not scale is listing every object of a type with `ledger_data` and `type`. The server walks the whole state tree in key order, up to 256 objects a page in JSON, and a page holds only the matches in the slice it walked, often none; only a page without `marker` ends the list. On mainnet that is tens of thousands of pages, hours of requests, on any server. A few capped pages give a sample, not a list.
+
+To know every vault, loan broker and loan, follow ledgers instead, from the ledger where `SingleAssetVault` was enabled: no lending object can exist before it, so each one appears as a `CreatedNode` in the metadata of a transaction after it, and its changes and deletion follow in later ledgers. One `ledger` request with `transactions` and `expand` per ledger, or the `transactions` stream, keeps the list complete; current values come by ID from `vault_info` and `ledger_entry`.
+
+Requests without `api_version` get version 2 (see above). A client that reads both shapes takes the transaction from `tx_json` or the top level, the metadata from `meta` or `metaData`, and the hash, `ledger_index` and close time from the envelope in version 2. `ledger_data` and an expanded `ledger` count 5 requests against the limits below, so a backend that polls should be whitelisted by the server's operator.
+
 ## Limits
 
 A server can limit each client's requests, response bytes and open connections, like Clio's DOS guard; a client over its limit gets `slowDown` (`error_code` 10), over HTTP with status 503. See [running.md](running.md#public-access).

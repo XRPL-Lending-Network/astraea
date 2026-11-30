@@ -8,6 +8,12 @@ JSON and binary, with filters, a second page through the marker Clio gave,
 and a set of malformed requests whose errors must match too. State methods
 are asked at ledgers where Astraea has state (found by probing).
 
+The lending group sends what a lending dashboard backend sends, in its own
+shapes: Vault, LoanBroker and Loan objects through type-filtered ledger_data
+pages (with a limit above the server's cap, following the marker), each of
+them by ID through ledger_entry and vault_info, ledgers with their
+transactions, and feature. See docs/api.md, "Lending dashboards".
+
 Clio can be a local one or a public one (for example https://s2.ripple.com:51234
 for mainnet). A remote Clio gets a pause between requests and retries on
 dropped connections.
@@ -36,6 +42,7 @@ import urllib.request
 
 GENESIS = "rHb9CJAWyB4rj91VRWn96DkukG4bwdtyTh"
 UNFUNDED = "rrrrrrrrrrrrrrrrrrrrBZbvji"
+LENDING = ("Vault", "LoanBroker", "Loan")
 
 # Fields that describe the server, not the data.
 NOTES = {"warnings", "warning", "status"}
@@ -83,8 +90,8 @@ def parse_args():
     ap.add_argument("--seed", type=int, default=None, help="repeat a run (printed at the start)")
     ap.add_argument("--pace", type=float, default=None,
                     help="seconds between requests to Clio (default 0 for a local Clio, 0.4 otherwise)")
-    ap.add_argument("--only", default="history,state,errors",
-                    help="comma-separated groups: history, state, errors")
+    ap.add_argument("--only", default="history,state,lending,errors",
+                    help="comma-separated groups: history, state, lending, errors")
     ap.add_argument("--max-cases", type=int, default=0, help="stop after this many requests (0: all)")
     ap.add_argument("--report", help="write the JSON report here")
     ap.add_argument("--verbose", action="store_true", help="also print the requests that match")
@@ -317,6 +324,39 @@ def build(rng, ours, groups, lo, hi, floor):
         for seq, mpt in pick(rng, f["mpts"], 6):
             cases.append(("mpt_holders", {"mpt_issuance_id": mpt, "ledger_index": at(seq), "limit": 20}))
 
+    if "lending" in groups and floor is not None:
+        s = hi
+        objects = [(seq if seq >= floor else s, idx, kind)
+                   for seq, idx, kind in f["objects"] if kind in LENDING]
+        # Up to five pages of each type, as a dashboard walks them; the limit
+        # is above the cap, and a page holds only the matches in the slice of
+        # state it walked.
+        for t in ("vault", "loan_broker", "loan"):
+            marker = None
+            for _ in range(5):
+                p = {"ledger_index": s, "type": t, "limit": 400, "binary": False}
+                if marker:
+                    p["marker"] = marker
+                cases.append(("ledger_data", p))
+                r = ours.call("ledger_data", p)
+                objects += [(s, o["index"], o["LedgerEntryType"]) for o in r.get("state", [])]
+                marker = r.get("marker")
+                if not marker:
+                    break
+        for seq, idx, kind in pick(rng, objects, 20):
+            cases.append(("ledger_entry", {"index": idx, "ledger_index": seq}))
+            if kind == "Vault":
+                cases.append(("vault_info", {"vault_id": idx, "ledger_index": seq}))
+        changed = sorted({seq for seq, _, kind in f["objects"] if kind in LENDING})
+        for seq in changed[:5]:
+            cases.append(("ledger", {"ledger_index": seq, "transactions": True, "expand": True}))
+        cases += [
+            ("feature", {"ledger_index": s}),
+            ("vault_info", {"vault_id": "AB" * 32, "ledger_index": s}),
+            ("vault_info", {"vault_id": "xyz", "ledger_index": s}),
+            ("ledger_entry", {"index": "AB" * 32, "ledger_index": s}),
+        ]
+
     if "errors" in groups:
         cases += [
             ("tx", {"transaction": "00" * 32}),
@@ -377,7 +417,7 @@ def main():
     clio_lo = clio_info.get("complete_ledgers", f"{lo}-0").split(",")[0].split("-")[0]
     lo = max(lo, int(clio_lo))
     hi = min(top, int(theirs["ledger_index"])) - 10
-    floor = state_floor(ours, lo, hi) if groups & {"state", "errors"} else None
+    floor = state_floor(ours, lo, hi) if groups & {"state", "lending", "errors"} else None
     clio_version = clio_info.get("clio_version", "?")
     print(f"seed {seed}; Astraea {ARGS.astraea}, Clio {ARGS.clio} ({clio_version}); "
           f"common range {lo}..{hi}; state from {floor}; pause {pace}s", flush=True)
