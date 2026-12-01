@@ -9,6 +9,7 @@ It stores the whole public history, from ledger 32571 to the current ledger, in 
 Astraea checks every ledger before it writes it: the transaction tree, the state tree and the parent-hash chain are rebuilt from the data, and a ledger counts as validated only when validators from the UNL in force at the time signed it. The signatures and UNL lists are archived next to the history. From them Astraea builds evidence packages: proof that a ledger, transaction or state object is what it says, which anyone can check offline without trusting Astraea or any node.
 
 - [API](api.md): methods, parameters, differences from Clio and errors.
+- [Vaults and lending](lending.md): vaults, loan brokers and loans, and how to follow them.
 - [Running](running.md): building, configuring and operating a server.
 - [Architecture](architecture.md): how the parts fit together.
 - [Compared with Clio](compared-with-clio.md): how they are built and measured.

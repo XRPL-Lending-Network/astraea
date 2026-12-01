@@ -40,6 +40,7 @@ PAGES = [
     ("docs/web-server.md", "web-server.html"),
     ("docs/tools.md", "tools.html"),
     ("docs/api.md", "api.html"),
+    ("docs/lending.md", "lending.html"),
     ("docs/evidence-format.md", "evidence-format.html"),
     ("docs/running.md", "running.html"),
     ("docs/metrics.md", "metrics.html"),

@@ -88,7 +88,7 @@ Clio keeps history in a database server. Astraea keeps it in files, in a codec b
 
 Clio-compatible methods, answered from Astraea's own data:
 
-`server_info`, `ping`, `ledger`, `tx` (by hash or CTID), `account_tx`, `account_info`, `account_lines`, `account_objects`, `account_offers`, `ledger_entry`, `ledger_data`, `mpt_holders`, `account_mptoken_issuances`, `account_mptokens`, `vault_info`, `account_nfts`, `nft_buy_offers`, `nft_sell_offers`, `nft_info`, `nft_history`, `nfts_by_issuer`, `book_changes`, and WebSocket `subscribe` for the `ledger`, `transactions`, `book_changes`, `validations` and `manifests` streams and for accounts.
+`server_info`, `ping`, `ledger`, `tx` (by hash or CTID), `account_tx`, `account_info`, `account_lines`, `account_objects`, `account_offers`, `ledger_entry`, `ledger_data`, `mpt_holders`, `account_mptoken_issuances`, `account_mptokens`, `vault_info`, `account_nfts`, `nft_buy_offers`, `nft_sell_offers`, `nft_info`, `nft_history`, `nfts_by_issuer`, `book_changes`, `feature`, and WebSocket `subscribe` for the `ledger`, `transactions`, `book_changes`, `validations` and `manifests` streams and for accounts.
 
 Methods that Clio forwards to a node (`fee`, `server_state`, `ledger_current`, `server_definitions`, and read-only queries against the open ledger) are forwarded the same way. `submit` and `simulate` can be forwarded for your own services with `--forward-submissions`: they are off by default, never available on a public listener, and Astraea never signs on a client's behalf.
 
@@ -97,6 +97,16 @@ Methods that Clio forwards to a node (`fee`, `server_state`, `ledger_current`, `
 Proof methods: `proof_ledger`, `proof_tx` and `proof_entry` return an evidence package. The package format is described in [docs/evidence-format.md](docs/evidence-format.md), and `witness-verify evidence` checks one offline. `proof_ledger` and `proof_tx` cover all of history: an old ledger is reached through the skip lists the network keeps in its own state, which hold the hash of every 256th ledger since the start. `proof_entry` proves an object, or its absence, in the latest state or at any earlier ledger the server has state for.
 
 See [docs/api.md](docs/api.md) for parameters, differences from Clio and error behaviour.
+
+## Vaults and lending
+
+<p align="center">
+  <img src="assets/lending.svg" alt="Vaults, vault shares, loan brokers and loans on the ledger; Astraea answers them as Clio does and through the ledgers that changed them; dashboards and proofs are built on top" width="100%">
+</p>
+
+Vaults (XLS-65), loan brokers and loans (XLS-66) are answered as Clio 2.8 answers them: `vault_info` with the vault's share issuance, `ledger_entry` with the `vault`, `loan_broker` and `loan` selectors, `account_objects` by type, `mpt_holders` for a vault's depositors, `account_mptoken_issuances` and `account_mptokens`, `account_tx` filtered by `tx_type` or by MPT, and `feature` to tell whether lending is enabled on the network. Each state question can name an earlier ledger, and `proof_entry` proves a vault's, a broker's or a loan's state in a package anyone can check offline.
+
+A service that needs every vault, broker and loan follows ledgers from the amendment's activation instead of walking the state tree; [docs/lending.md](docs/lending.md) describes how, and the `lending` group of the Clio check compares a dashboard's requests with Clio in full.
 
 ## What a proof shows
 
@@ -136,7 +146,7 @@ Running a node of your own is covered in [docs/running.md](docs/running.md). The
 
 ## Status and plans
 
-Version 0.1 covered what a Clio replacement needs plus proofs; 0.2 extended proofs to all of history; 0.3 completed Clio's surface and added what a public server needs; 0.4 made the history smaller and removed research code that was never part of the server; 0.5 added separate listeners for public clients and is the first stable release; 0.5.5 answers state queries on older ledgers from a version index, charges public clients for the handling time they use, and comes with a documentation site and a public endpoint. What comes next is in [ROADMAP.md](ROADMAP.md).
+Version 0.1 covered what a Clio replacement needs plus proofs; 0.2 extended proofs to all of history; 0.3 completed Clio's surface and added what a public server needs; 0.4 made the history smaller and removed research code that was never part of the server; 0.5 added separate listeners for public clients and is the first stable release; 0.5.5 answers state queries on older ledgers from a version index, charges public clients for the handling time they use, and comes with a documentation site and a public endpoint; 0.6 serves vaults, loan brokers and loans, MPT issuances and holdings, Batch transactions and `feature` as Clio does, and keeps loading when xrpld adds fields this build does not know. What comes next is in [ROADMAP.md](ROADMAP.md).
 
 ### Full history
 
