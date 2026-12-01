@@ -318,9 +318,11 @@ fn issue(v: &[u8]) -> Value {
     match v.len() {
         20 => json!({ "currency": "XRP" }),
         44 => {
-            // MPT: issuer, "no account", issuance sequence; the MPTID is the sequence plus the issuer.
+            // MPT: issuer, "no account", issuance sequence. xrpld writes the
+            // sequence little-endian here (STIssue), while the MPTID holds it
+            // big-endian before the issuer.
             let mut id = Vec::with_capacity(24);
-            id.extend_from_slice(&v[40..44]);
+            id.extend(v[40..44].iter().rev());
             id.extend_from_slice(&v[..20]);
             json!({ "mpt_issuance_id": hex_upper(&id) })
         }
@@ -587,6 +589,21 @@ mod tests {
         assert_eq!(currency(&c), "EUR");
         c[0] = 0x53;
         assert_eq!(currency(&c).len(), 40);
+    }
+
+    #[test]
+    fn mpt_issue_like_xrpld() {
+        // The Asset of a devnet Vault (ledger 135384) and xrpld's JSON for it.
+        let v = hex::decode(concat!(
+            "934C43A14646B54DF3F161456697284B593CBBA4",
+            "0000000000000000000000000000000000000001",
+            "D6100200",
+        ))
+        .unwrap();
+        assert_eq!(
+            issue(&v),
+            json!({"mpt_issuance_id": "000210D6934C43A14646B54DF3F161456697284B593CBBA4"})
+        );
     }
 
     #[test]
