@@ -62,9 +62,9 @@ KNOWN = [
      "xrpld 3.4.1 supports LendingProtocolV1_1; the libxrpl of Clio 2.8 does not"),
     # Asked for one of those by name, Clio 2.8 answers badFeature and Astraea
     # answers with the amendment and the ledger.
-    ("feature", r"^\.(error|error_code|error_message|ledger_hash|ledger_index|validated)$",
+    ("feature", r"^\.(error|error_code|error_message|ledger_hash|ledger_index|validated|type)$",
      "Clio 2.8 does not know amendments newer than its libxrpl",
-     r"^(badFeature|40|Feature unknown or invalid\.|null)$"),
+     r"^(badFeature|40|Feature unknown or invalid\.|response|null)$"),
     ("feature", r"^\.error_message$", "each server names itself", r"through Clio\.$"),
 ]
 
@@ -395,6 +395,8 @@ def build(rng, ours, groups, lo, hi, floor):
                 ("feature", {"vetoed": True, "ledger_index": s}),
                 ("ledger_data", {"ledger_index": s, "marker": "zz"}),
                 ("account_mptokens", {"account": "rBadAddress", "ledger_index": s}),
+                ("account_mptoken_issuances", {"account": "rBadAddress", "ledger_index": s}),
+                ("account_lines", {"account": "rBadAddress", "ledger_index": s}),
                 ("account_mptoken_issuances", {"account": UNFUNDED, "ledger_index": s}),
             ]
     return cases, seqs

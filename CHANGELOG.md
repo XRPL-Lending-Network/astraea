@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6.1
+
+- `account_lines`, `account_mptokens` and `account_mptoken_issuances` answer a malformed `account` with the message `Account malformed.`, as Clio does for these three methods, instead of `accountMalformed`, which Clio keeps for `account_info` and `account_objects`. The error code (`actMalformed`, 35) was already the same. The full Clio check after the 0.6.0 deployment found it; a test pins the message, and the check now sends a malformed account to all three.
+- The Clio check counts the `type` field of Clio's `badFeature` answer, for an amendment newer than Clio's libxrpl, as the known difference it is.
+
 ## 0.6.0
 
 - An `Asset` (or any Issue field) holding an MPT now gives the right `mpt_issuance_id`. xrpld stores the issuance sequence of such an Issue little-endian, and Astraea put those bytes into the MPTID as they were, so a Vault with an MPT asset showed `D6100200...` where xrpld and Clio show `000210D6...`. This touched `ledger_entry`, `account_objects`, `ledger_data`, transactions and metadata with an MPT `Asset`, `book_changes`, and the `mpt_issuance_id` filter of `account_tx` for such fields. Found by comparing object histories with xrpld's metadata on devnet; a test pins it on that Vault's bytes.

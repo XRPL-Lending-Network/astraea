@@ -128,6 +128,18 @@ fn invalid_marker() -> RpcError {
     invalid_params("Invalid marker.")
 }
 
+/// Clio words a malformed account two ways: "accountMalformed" in the older
+/// handlers (account_info, account_objects) and "Account malformed." in
+/// account_lines, account_mptokens and account_mptoken_issuances. The code is
+/// the same; only the message changes.
+fn spelled_out(e: RpcError) -> RpcError {
+    if e.error == "actMalformed" {
+        rpc_err("actMalformed", 35, "Account malformed.")
+    } else {
+        e
+    }
+}
+
 /// marker for account objects: "key hex,page number".
 fn parse_cursor(p: &Map<String, Value>) -> Res<Option<([u8; 32], u32)>> {
     let s = match p.get("marker") {
@@ -487,9 +499,9 @@ impl Engine {
         // For peer, Clio responds with a generic error message, not "accountMalformed".
         let peer = p
             .get("peer")
-            .map(|v| account_id(v).map_err(|_| rpc_err("actMalformed", 35, "Account malformed.")))
+            .map(|v| account_id(v).map_err(spelled_out))
             .transpose()?;
-        let (account, seq, hash) = self.owner_at(p, true)?;
+        let (account, seq, hash) = self.owner_at(p, true).map_err(spelled_out)?;
         let ignore_default = as_bool(p.get("ignore_default"));
         let mut lines = Vec::new();
         let marker = self.owned(&account, seq, limit, cursor, false, &mut |k, d| {
@@ -549,7 +561,7 @@ impl Engine {
     ) -> Res<Map<String, Value>> {
         let limit = owned_limit(p)?;
         let cursor = parse_cursor(p)?;
-        let (account, seq, hash) = self.owner_at(p, true)?;
+        let (account, seq, hash) = self.owner_at(p, true).map_err(spelled_out)?;
         let issuer = json!(xrpl_json::account(&account));
         let mut issuances = Vec::new();
         let marker = self.owned(&account, seq, limit, cursor, false, &mut |k, d| {
@@ -574,7 +586,7 @@ impl Engine {
     pub(crate) fn account_mptokens(&self, p: &Map<String, Value>) -> Res<Map<String, Value>> {
         let limit = owned_limit(p)?;
         let cursor = parse_cursor(p)?;
-        let (account, seq, hash) = self.owner_at(p, true)?;
+        let (account, seq, hash) = self.owner_at(p, true).map_err(spelled_out)?;
         let mut tokens = Vec::new();
         let marker = self.owned(&account, seq, limit, cursor, false, &mut |k, d| {
             let node = xrpl_json::ledger_entry(k, d).map_err(internal)?;
@@ -1016,6 +1028,18 @@ fn offer(key: &[u8; 32], node: &Map<String, Value>) -> Res<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The message public Clio 2.8 gave for `"account": "rBadAddress"`.
+    #[test]
+    fn malformed_account_is_spelled_out_like_clio() {
+        let e = spelled_out(account_id(&json!("rBadAddress")).unwrap_err());
+        assert_eq!(
+            (e.error, e.code, e.message.as_str()),
+            ("actMalformed", 35, "Account malformed.")
+        );
+        let other = spelled_out(invalid_params("Invalid marker."));
+        assert_eq!(other.message, "Invalid marker.");
+    }
 
     /// A missing required field gives an error with the key, not a
     /// line full of zeros.
