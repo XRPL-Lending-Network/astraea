@@ -1173,6 +1173,24 @@ impl StateStore {
         Ok(Some((from, to)))
     }
 
+    /// Forgets a backfill mark that lies below `first`, the first ledger the
+    /// history holds. Such a mark was written by a try that ran while the
+    /// history was still empty: nothing was read, the ledgers below `first`
+    /// will never come, and the store has to start from the tokens in its
+    /// state (`seed_nfts`) like any store whose history begins late.
+    pub fn drop_nft_mark_below(&self, first: u32) -> Result<bool, String> {
+        match self.meta_u32(NFT_FILL)? {
+            Some(fill) if fill < first => {
+                let mut b = self.db.batch();
+                b.remove(&self.meta, NFT_FILL);
+                b.remove(&self.meta, NFT_FILL_FROM);
+                b.commit().map_err(err)?;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     /// The starting point for an NFT index whose history doesn't reach back to
     /// the first NFTs: every token in the state at the snapshot ledger, at the
     /// owner whose page holds it, as Clio fills its tables from its first
@@ -2362,6 +2380,36 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn nft_mark_below_the_history_is_dropped_and_the_store_seeded() {
+        // A store that began at ledger 7: the first try ran while the history
+        // was still empty and left its mark at ledger 0.
+        let dir = tempfile::tempdir().unwrap();
+        let s = StateStore::open(dir.path()).unwrap();
+        s.load_snapshot(7, &header(7), std::iter::empty()).unwrap();
+        assert_eq!(s.start_nft_index().unwrap(), 8);
+        let read = |seqs: &[u32]| -> Result<Vec<Ledger>, String> {
+            match seqs.iter().find(|&&n| n < 8) {
+                Some(n) => Err(format!("ledger {n} is not in history")),
+                None => Ok(seqs.iter().map(|&n| empty(n)).collect()),
+            }
+        };
+        assert!(s.backfill_nfts(0, 1, &read, &|_, _| {}).is_err());
+        assert_eq!(s.meta_u32(NFT_FILL).unwrap(), Some(0));
+        // With the mark in place seeding is refused and the fill waits forever.
+        s.seed_nfts().unwrap();
+        assert_eq!(s.meta_u32(NFT_FILL).unwrap(), Some(0));
+        // The history starts at 8: the mark goes, the store is seeded from its
+        // state and has nothing left to fill.
+        assert!(s.drop_nft_mark_below(8).unwrap());
+        s.seed_nfts().unwrap();
+        assert_eq!(s.meta_u32(NFT_FILL).unwrap(), Some(8));
+        assert_eq!(s.backfill_nfts(8, 1, &read, &|_, _| {}).unwrap(), None);
+        assert_eq!(s.nft_coverage().unwrap(), Some(7));
+        // A mark at or above the first ledger stays.
+        assert!(!s.drop_nft_mark_below(8).unwrap());
     }
 
     #[test]

@@ -44,13 +44,24 @@ use witness_core::validation::Validation;
 const KEEP_LEDGERS: u32 = 4096;
 /// Raw validations (for evidence bundles) are kept for this many recent
 /// ledgers; beyond that, ledgers are proven by anchor evidence
-/// saved in storage and a chain of headers.
-const RAW_LEDGERS: u32 = 512;
+/// saved in storage and a chain of headers. As long as the checked ones, so
+/// a ledger that can be confirmed still has its raw validations for the
+/// anchor: about 35 validators x 350 bytes x 4096 ledgers, some 50 MB.
+const RAW_LEDGERS: u32 = KEEP_LEDGERS;
 /// How far ahead of the latest ledger of known validators validations are
 /// stored: anything further is not our stream or a different network.
 const AHEAD: u32 = 64;
 /// Maximum validations per ledger: the network has dozens of validators.
 const PER_LEDGER: usize = 1024;
+/// Of those, validations from keys that are not known validators: they are
+/// not needed for the quorum and must not take the room of the known ones.
+const PER_LEDGER_UNKNOWN: usize = 256;
+/// Validations of one known validator per ledger: one per hash it signed,
+/// a few are enough to see a conflict.
+const PER_VALIDATOR: usize = 4;
+/// A session that lasted this long was healthy (one without validations ends
+/// after a minute): the reconnect delay starts over.
+const HEALTHY_SESSION: Duration = Duration::from_secs(300);
 /// How often to reread the list archive.
 const RELOAD_LISTS: Duration = Duration::from_secs(600);
 /// Minimum interval between asking the node about an unknown signing key.
@@ -102,7 +113,10 @@ struct Inner {
     to_master: HashMap<Key, Key>,
     /// Validator master keys from the lists: their validations move the retention window.
     known: BTreeSet<Key>,
-    /// Highest ledger sequence seen in validations from known validators.
+    /// Known validator's master key -> highest ledger sequence it validated.
+    latest: HashMap<Key, u32>,
+    /// Highest ledger sequence that enough known validators have reached
+    /// (`agreed_top`): one key alone cannot move it.
     top: u32,
     /// Ledger → verified validations: (signing key, hash, full flag, signing time).
     validations: BTreeMap<u32, Vec<Checked>>,
@@ -133,6 +147,7 @@ impl Confirmer {
                 raw: BTreeMap::new(),
                 to_master: HashMap::new(),
                 known: BTreeSet::new(),
+                latest: HashMap::new(),
                 top: 0,
                 validations: BTreeMap::new(),
                 asked: HashMap::new(),
@@ -212,14 +227,18 @@ impl Confirmer {
 
     /// Accepts a raw validation: the signature must check out.
     ///
-    /// Only validations from known validators move the retention window;
-    /// otherwise a stranger's valid signature with a distant sequence could
-    /// wipe the buffers and the quorum of the current ledger. Sequences beyond the window, ahead or behind, are not
-    /// stored, and a ledger gets at most `PER_LEDGER` entries. A full
+    /// Only validations from known validators move the retention window, and
+    /// only when several of them reached the sequence; otherwise one valid
+    /// signature with a distant sequence could wipe the buffers and the quorum
+    /// of the current ledger. Sequences beyond the window, ahead or behind, are not
+    /// stored, and a ledger gets at most `PER_LEDGER` entries, with separate
+    /// limits per known validator and for all unknown keys together. A full
     /// validation replaces a partial one from the same key for the same hash.
     pub fn add_validation(&self, raw: &[u8]) -> Result<Key, String> {
         let v = Validation::parse(raw).map_err(|e| e.to_string());
-        let mut g = self.lock();
+        let mut guard = self.lock();
+        // A plain reference, so that fields can be borrowed separately.
+        let g = &mut *guard;
         let v = match v.and_then(|v| v.verify().map(|()| v).map_err(|e| e.to_string())) {
             Ok(v) => v,
             Err(e) => {
@@ -228,14 +247,23 @@ impl Confirmer {
             }
         };
         g.stats.validations += 1;
-        self.refresh_lists(&mut g);
+        self.refresh_lists(g);
         let seq = v.ledger_sequence;
-        let trusted = g
+        // Master key, if this is a known validator.
+        let master: Option<Key> = g
             .to_master
             .get(&v.signing_pub_key)
-            .is_some_and(|m| g.known.contains(m));
-        if trusted && seq > g.top {
-            g.top = seq;
+            .filter(|m| g.known.contains(*m))
+            .cloned();
+        if let Some(m) = &master {
+            let e = g.latest.entry(m.clone()).or_insert(0);
+            if seq > *e {
+                *e = seq;
+                let t = agreed_top(&g.latest, g.known.len());
+                if t > g.top {
+                    g.top = t;
+                }
+            }
         }
         if g.top > 0
             && (seq.saturating_add(KEEP_LEDGERS) < g.top || seq > g.top.saturating_add(AHEAD))
@@ -270,13 +298,33 @@ impl Confirmer {
             }
             None if list.len() >= PER_LEDGER => {}
             None => {
-                list.push(entry);
-                g.raw.entry(seq).or_default().push((
-                    raw.to_vec(),
-                    now,
-                    v.ledger_hash,
-                    v.signing_pub_key.clone(),
-                ));
+                // Room is counted per known validator and separately for
+                // unknown keys, so nobody can use up another's.
+                let room = match &master {
+                    Some(m) => {
+                        list.iter()
+                            .filter(|(k, ..)| g.to_master.get(k) == Some(m))
+                            .count()
+                            < PER_VALIDATOR
+                    }
+                    None => {
+                        list.iter()
+                            .filter(|(k, ..)| {
+                                !g.to_master.get(k).is_some_and(|m| g.known.contains(m))
+                            })
+                            .count()
+                            < PER_LEDGER_UNKNOWN
+                    }
+                };
+                if room {
+                    list.push(entry);
+                    g.raw.entry(seq).or_default().push((
+                        raw.to_vec(),
+                        now,
+                        v.ledger_hash,
+                        v.signing_pub_key.clone(),
+                    ));
+                }
             }
         }
         // Without known validators (lists not read yet) there is no window:
@@ -454,12 +502,52 @@ fn rebuild_masters(g: &mut Inner) {
     let mut all = g.lists.manifests.clone();
     all.extend(g.node_manifests.iter().cloned());
     g.to_master = signing_to_master(&all).0;
-    g.known = g
-        .lists
-        .seen
-        .iter()
-        .flat_map(|s| s.list.validators.iter().cloned())
-        .collect();
+    // Validators of each publisher's newest list in effect now: keys removed
+    // from the UNL long ago must not count as known. If no list is in effect
+    // (all expired, clock off), fall back to every archived list.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().saturating_sub(RIPPLE_EPOCH))
+        .unwrap_or(0);
+    let now = u32::try_from(now).unwrap_or(u32::MAX);
+    let mut current: BTreeMap<&Key, (u64, &BTreeSet<Key>)> = BTreeMap::new();
+    for s in &g.lists.seen {
+        let l = &s.list;
+        if l.valid_between(now, now)
+            && current
+                .get(&l.publisher)
+                .is_none_or(|(seq, _)| *seq < l.sequence)
+        {
+            current.insert(&l.publisher, (l.sequence, &l.validators));
+        }
+    }
+    let known: BTreeSet<Key> = if current.is_empty() {
+        g.lists
+            .seen
+            .iter()
+            .flat_map(|s| s.list.validators.iter().cloned())
+            .collect()
+    } else {
+        current
+            .values()
+            .flat_map(|(_, validators)| validators.iter().cloned())
+            .collect()
+    };
+    g.latest.retain(|k, _| known.contains(k));
+    g.known = known;
+}
+
+/// Seconds between the Unix epoch and the XRPL epoch (2000-01-01).
+const RIPPLE_EPOCH: u64 = 946_684_800;
+
+/// Highest sequence reached by more than a fifth of the known validators.
+/// The quorum rule already assumes that fewer than that are faulty, so a few
+/// keys with a made-up sequence cannot move the retention window.
+fn agreed_top(latest: &HashMap<Key, u32>, known: usize) -> u32 {
+    let need = known / 5 + 1;
+    let mut seqs: Vec<u32> = latest.values().copied().collect();
+    seqs.sort_unstable_by(|a, b| b.cmp(a));
+    seqs.get(need - 1).copied().unwrap_or(0)
 }
 
 /// Listens to the node's validation stream for the life of the process; reconnects on drop.
@@ -470,9 +558,14 @@ pub type NodeStreams = tokio::sync::broadcast::Sender<Arc<str>>;
 pub async fn listen(url: String, confirmer: Confirmer, streams: Option<NodeStreams>) {
     let mut backoff = Duration::from_secs(1);
     loop {
-        match session(&url, &confirmer, streams.as_ref()).await {
-            Ok(()) => backoff = Duration::from_secs(1),
-            Err(e) => warn!("validations {url}: {e}"),
+        let started = Instant::now();
+        if let Err(e) = session(&url, &confirmer, streams.as_ref()).await {
+            warn!("validations {url}: {e}");
+        }
+        // A session only ends with an error, so the delay is reset by how
+        // long it lived, not by how it ended.
+        if started.elapsed() >= HEALTHY_SESSION {
+            backoff = Duration::from_secs(1);
         }
         confirmer.lock().stats.connected = false;
         tokio::time::sleep(backoff).await;
@@ -676,6 +769,93 @@ mod tests {
         fields.push(sig.len() as u8);
         fields.extend(sig);
         fields
+    }
+
+    /// Public key of the test key `seed`, as `foreign` signs with.
+    fn test_key(seed: u8) -> Key {
+        let k = ed25519_dalek::SigningKey::from_bytes(&[seed; 32]);
+        let mut pk = vec![0xED];
+        pk.extend(k.verifying_key().to_bytes());
+        pk
+    }
+
+    /// A confirmer without lists where the test keys `seeds` are known
+    /// validators signing with their master keys.
+    fn trusting(seeds: std::ops::RangeInclusive<u8>) -> (tempfile::TempDir, Confirmer) {
+        let dir = tempfile::tempdir().unwrap();
+        let c = Confirmer::new(Vec::new(), dir.path().to_path_buf());
+        // The first read of the empty archive resets the key mapping: do it
+        // before filling the mapping by hand.
+        let _ = c.latest_lists();
+        {
+            let mut g = c.lock();
+            for s in seeds {
+                let k = test_key(s);
+                g.to_master.insert(k.clone(), k.clone());
+                g.known.insert(k);
+            }
+        }
+        (dir, c)
+    }
+
+    /// A known key with a made-up distant sequence does not move the window:
+    /// the buffers stay and later ledgers keep collecting validations.
+    #[test]
+    fn one_known_key_cannot_move_the_window() {
+        let (_dir, c) = trusting(1..=10);
+        for s in 1..=10u8 {
+            c.add_validation(&foreign(1000, true, s, [1; 32], 10))
+                .unwrap();
+        }
+        assert_eq!(c.lock().top, 1000);
+        for far in [u32::MAX - 1, u32::MAX] {
+            c.add_validation(&foreign(far, true, 1, [2; 32], 11))
+                .unwrap();
+        }
+        // Two keys are still fewer than needed: 10 / 5 + 1 = 3.
+        c.add_validation(&foreign(u32::MAX, true, 2, [2; 32], 11))
+            .unwrap();
+        assert_eq!(c.lock().top, 1000);
+        assert_eq!(c.validations_for(1000, &[1; 32]).len(), 10);
+        for s in 1..=10u8 {
+            c.add_validation(&foreign(1001, true, s, [3; 32], 12))
+                .unwrap();
+        }
+        assert_eq!(c.lock().top, 1001);
+        assert_eq!(c.lock().validations[&1001].len(), 10);
+        assert_eq!(c.validations_for(1001, &[3; 32]).len(), 10);
+        assert_eq!(c.validations_for(1000, &[1; 32]).len(), 10);
+        assert!(c.lock().validations.keys().all(|k| *k <= 1001));
+    }
+
+    /// A stranger signing many hashes for a ledger does not take the room of
+    /// known validators, and a known one has only its own few slots.
+    #[test]
+    fn strangers_cannot_crowd_out_known_validators() {
+        let (_dir, c) = trusting(1..=10);
+        for i in 0..(PER_LEDGER as u32 + 100) {
+            let mut h = [0xAA; 32];
+            h[..4].copy_from_slice(&i.to_be_bytes());
+            c.add_validation(&foreign(500, true, 99, h, 10)).unwrap();
+        }
+        assert_eq!(c.lock().validations[&500].len(), PER_LEDGER_UNKNOWN);
+        for i in 0..10u8 {
+            c.add_validation(&foreign(500, true, 1, [i; 32], 10))
+                .unwrap();
+        }
+        for s in 2..=10u8 {
+            c.add_validation(&foreign(500, true, s, [1; 32], 10))
+                .unwrap();
+        }
+        assert_eq!(c.validations_for(500, &[1; 32]).len(), 10);
+        assert_eq!(
+            c.lock().validations[&500].len(),
+            PER_LEDGER_UNKNOWN + PER_VALIDATOR + 9
+        );
+        assert_eq!(
+            c.lock().raw[&500].len(),
+            PER_LEDGER_UNKNOWN + PER_VALIDATOR + 9
+        );
     }
 
     /// A full validation after a partial one from the same key for the same

@@ -219,7 +219,9 @@ fn backfill_nfts(state: &Arc<StateStore>, history: &Path, start: u32) -> Result<
         .into_iter()
         .chain(reader.first())
         .min()
-        .unwrap_or(start);
+        // Nothing to read yet, and no telling where the history will start:
+        // a mark written now would point below it.
+        .ok_or("the history holds no ledger yet")?;
     // Ledgers of one cold block go to one reader thread, and a batch of
     // recent ledgers fits in a block or two, so the batch is read in pieces
     // on several threads.
@@ -265,6 +267,9 @@ fn backfill_nfts(state: &Arc<StateStore>, history: &Path, start: u32) -> Result<
     // History that doesn't reach the first NFTs can't say who holds a token
     // that hasn't moved since: such a store starts from the tokens in its state.
     if first > start {
+        if state.drop_nft_mark_below(first)? {
+            info!("NFT index: a mark below the history (it starts at {first}) dropped");
+        }
         state.seed_nfts()?;
     }
     if let Some((from, to)) =
@@ -319,16 +324,23 @@ fn try_confirm(sink: &Sink, confirmer: &Confirmer, metrics: &Shared) -> Result<(
                 .last_evidence()?
                 .is_none_or(|e| seq / 256 > e / 256)
             {
-                let vals: Vec<ValidationEvidence> = confirmer
-                    .validations_for(seq, &hash)
-                    .into_iter()
-                    .map(|(raw, at)| ValidationEvidence {
-                        data: hex::encode_upper(raw),
-                        received_ms: at,
-                    })
-                    .collect();
-                sink.state.put_evidence(seq, &vals)?;
-                lock(metrics).evidence_ledger = seq;
+                let found = confirmer.validations_for(seq, &hash);
+                let raws: Vec<Vec<u8>> = found.iter().map(|(raw, _)| raw.clone()).collect();
+                // Only an anchor that proves the ledger by itself is written:
+                // the raw validations may be gone or incomplete, and an empty
+                // anchor would leave this stretch of ledgers without evidence.
+                // Without it the next confirmed ledger gets the anchor.
+                if confirmer.check_raw(seq, &raws, &hash).confirmed {
+                    let vals: Vec<ValidationEvidence> = found
+                        .into_iter()
+                        .map(|(raw, at)| ValidationEvidence {
+                            data: hex::encode_upper(raw),
+                            received_ms: at,
+                        })
+                        .collect();
+                    sink.state.put_evidence(seq, &vals)?;
+                    lock(metrics).evidence_ledger = seq;
+                }
             }
             lock(metrics).confirmed_ledger = seq;
             return Ok(());
@@ -789,14 +801,24 @@ async fn run(args: Args) -> Result<(), String> {
         let state = sink.state.clone();
         let scratch = args.data_dir.join("levels-backfill");
         std::thread::spawn(move || {
-            let t = Instant::now();
-            match state.backfill_levels(&scratch, 8, |m| info!("tree history: {m}")) {
-                Ok(Some((from, to))) => info!(
-                    "tree history rebuilt for ledgers {from}..{to} in {:.0} s",
-                    t.elapsed().as_secs_f64()
-                ),
-                Ok(None) => {}
-                Err(e) => warn!("tree history not rebuilt: {e}"),
+            // A failure may be temporary (disk, a busy store): try again
+            // later, like the NFT index below, not only after a restart.
+            loop {
+                let t = Instant::now();
+                match state.backfill_levels(&scratch, 8, |m| info!("tree history: {m}")) {
+                    Ok(Some((from, to))) => {
+                        info!(
+                            "tree history rebuilt for ledgers {from}..{to} in {:.0} s",
+                            t.elapsed().as_secs_f64()
+                        );
+                        break;
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        warn!("tree history not rebuilt yet: {e}; trying again in 10 minutes")
+                    }
+                }
+                std::thread::sleep(Duration::from_secs(600));
             }
         });
     }
