@@ -80,7 +80,7 @@ astraea-ingest \
 | `--limit-whitelist` | addresses or CIDR networks that are never limited, comma separated |
 | `--trusted-proxies` | proxies whose `CF-Connecting-IP`, `Forwarded` or `X-Forwarded-For` header names the client, comma separated |
 
-Before the first start, take a snapshot of the full ledger state with `astraea-snapshot` (it downloads every object over gRPC and refuses the result unless the rebuilt state tree matches the header's `account_hash`) and load it with `astraea-state --db <data-dir>/state load <snapshot>`. From then on `astraea-ingest` follows the network. History before the snapshot comes from the cold store.
+Before the first start, take a snapshot of the full ledger state with `astraea-snapshot` (it downloads every object over gRPC and refuses the result unless the rebuilt state tree matches the header's `account_hash`) load it with `astraea-state --db <data-dir>/state load <snapshot>`, and build the state tree with `astraea-state --db <data-dir>/state tree-build` (the loader refuses to start without it). From then on `astraea-ingest` follows the network. History before the snapshot comes from the cold store.
 
 Astraea serves at most 32 requests at once, 4 of them proofs, and gives each request 10 seconds. It doesn't terminate TLS: put it behind a reverse proxy or a tunnel for anything public.
 
