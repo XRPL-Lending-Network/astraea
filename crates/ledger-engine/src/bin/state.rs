@@ -913,6 +913,15 @@ fn main() -> Result<(), String> {
             part,
         } => {
             let cold = ledger_engine::cold::Cold::open(&dir)?.with_open_limit(threads.max(1) * 2);
+            // A recode that stopped between its renames is finished first: such
+            // a segment already reads as recoded and is not in the list below.
+            for s in cold.segments() {
+                if s.finish_recode()
+                    .map_err(|e| format!("segment {}: {e}", s.first))?
+                {
+                    eprintln!("segment {}: finished an interrupted recode", s.first);
+                }
+            }
             let todo: Vec<_> = cold
                 .segments()
                 .iter()

@@ -199,7 +199,21 @@ pub fn build(dir: &Path, b: &Build<'_>) -> Res<Value> {
     }
     let base_seq = b.first - 1;
     fs::create_dir_all(dir).map_err(io)?;
+    // A rebuild into a directory that already holds an index replaces the
+    // buckets one by one. The old manifest goes first, so a build that stops
+    // half way leaves a directory that does not open rather than a mix of old
+    // and new buckets, which each match their own footer.
+    match fs::remove_file(dir.join(MANIFEST)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
+        _ => {}
+    }
+    File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
     let tmp = dir.join("spill");
+    // Spill files left by an interrupted build would be read as this build's pairs.
+    match fs::remove_dir_all(&tmp) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
+        _ => {}
+    }
     fs::create_dir_all(&tmp).map_err(io)?;
     let spill_after = b.spill_after.max(1);
     let mut held: Vec<Vec<(Hash, u32)>> = vec![Vec::new(); BUCKETS];
@@ -309,6 +323,7 @@ pub fn build(dir: &Path, b: &Build<'_>) -> Res<Value> {
     });
     let text = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     sync_write(&dir.join(MANIFEST), &text)?;
+    File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
     Ok(manifest)
 }
 
@@ -772,6 +787,40 @@ mod tests {
         // Outside the range: refused, not answered.
         assert!(idx.version_at(&cold, &key(1), FIRST - 2).is_err());
         assert!(idx.version_at(&cold, &key(1), FIRST + N).is_err());
+    }
+
+    /// A build starts by removing the manifest and the spill files of an
+    /// earlier build, so neither an interrupted rebuild nor its leftovers
+    /// are read.
+    #[test]
+    fn rebuild_drops_the_old_manifest_and_stale_spill_files() {
+        let (_c, cold, base, _) = setup();
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let ma = build_into(a.path(), &cold, &base, 1 << 20);
+        // A spill file of an interrupted build: a pair for a key in bucket 0.
+        fs::create_dir_all(b.path().join("spill")).unwrap();
+        let mut stale = [0u8; 36];
+        stale[1] = 0xEE;
+        stale[32..].copy_from_slice(&FIRST.to_le_bytes());
+        fs::write(b.path().join("spill").join("00"), stale).unwrap();
+        let mb = build_into(b.path(), &cold, &base, 1 << 20);
+        assert_eq!(ma, mb);
+        assert_eq!(sha_of(a.path()), sha_of(b.path()));
+        // A rebuild that fails after it started leaves no manifest behind.
+        let bad = Build {
+            cold: &Cold::default(),
+            first: FIRST,
+            last: FIRST + N - 1,
+            base: base.clone(),
+            spill_after: 1 << 20,
+        };
+        assert!(build(b.path(), &bad).is_err());
+        assert!(
+            VersionIndex::open(b.path()).is_ok(),
+            "refused before it started"
+        );
+        fs::remove_file(b.path().join(MANIFEST)).unwrap();
+        assert!(VersionIndex::open(b.path()).is_err());
     }
 
     #[test]

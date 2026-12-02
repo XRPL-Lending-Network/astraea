@@ -313,6 +313,11 @@ impl HistoryWriter {
         let tx_idx = create_new(&tx_idx_path, TX_IDX_MAGIC)?;
         let ch = create_new(&ch_path, if delta { CH_MAGIC_DELTA } else { CH_MAGIC })?;
         let ch_idx = create_new(&ch_idx_path, CH_IDX_MAGIC)?;
+        // Headers on disk before the names are: a crash right after must not
+        // leave a file shorter than its header.
+        for f in [&tx, &tx_idx, &ch, &ch_idx] {
+            f.sync_all().map_err(io)?;
+        }
         sync_dir(dir)?;
         let tx_comp = match dict {
             Some(d) => zstd::bulk::Compressor::with_dictionary(tx_level, &d.bytes).map_err(io)?,
@@ -438,15 +443,40 @@ impl Segment {
 }
 
 fn scan(dir: &Path) -> Res<Vec<Arc<Segment>>> {
-    scan_with(dir, &[])
+    scan_with(dir, &[], true)
 }
 
-/// Directory scan; dictionaries from `known` are not reread.
-fn scan_with(dir: &Path, known: &[Dict]) -> Res<Vec<Arc<Segment>>> {
+/// Whether a segment's files are what a crash right after
+/// `HistoryWriter::create` leaves: some file is missing or shorter than its
+/// header, and no changes block was written, so no ledger was ever readable
+/// from it. The writer replaces such a segment when it starts again. A segment
+/// that holds changes data is never taken for one.
+fn creation_leftover(tx_path: &Path, ch_path: &Path) -> bool {
+    let len = |p: &Path| fs::metadata(p).ok().map(|m| m.len());
+    let short = |l: Option<u64>, header: usize| l.is_none_or(|l| l < header as u64);
+    let (tx, tx_idx) = (len(tx_path), len(&tx_path.with_extension("xwlt.idx")));
+    let (ch, ch_idx) = (len(ch_path), len(&ch_path.with_extension("xwlc.idx")));
+    let incomplete = short(tx, TX_MAGIC.len() + 32)
+        || short(tx_idx, TX_IDX_MAGIC.len())
+        || short(ch, CH_MAGIC.len())
+        || short(ch_idx, CH_IDX_MAGIC.len());
+    let no_changes = ch.is_none_or(|l| l <= CH_MAGIC.len() as u64)
+        && ch_idx.is_none_or(|l| l < (CH_IDX_MAGIC.len() + CH_ENTRY) as u64);
+    incomplete && no_changes
+}
+
+/// Directory scan; dictionaries from `known` are not reread. `warn` logs a
+/// skipped creation leftover: on open, not on every refresh.
+fn scan_with(dir: &Path, known: &[Dict], warn: bool) -> Res<Vec<Arc<Segment>>> {
     let mut out = Vec::new();
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Ok(out);
+    let entries = match fs::read_dir(dir) {
+        Ok(d) => d,
+        // No directory yet means no history; any other failure must not pass
+        // for an empty one.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+        Err(e) => return Err(format!("{}: {e}", dir.display())),
     };
+    let mut found = Vec::new();
     for e in entries {
         let tx_path = e.map_err(io)?.path();
         if tx_path.extension().is_none_or(|x| x != "xwlt") {
@@ -456,7 +486,26 @@ fn scan_with(dir: &Path, known: &[Dict]) -> Res<Vec<Arc<Segment>>> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
+        let start = name
+            .strip_prefix("txl-")
+            .and_then(|r| r.strip_suffix(".xwlt"))
+            .and_then(|f| f.parse::<u32>().ok())
+            .ok_or(format!("{name}: segment name has no ledger sequence"))?;
+        found.push((start, name, tx_path));
+    }
+    let newest = found.iter().map(|f| f.0).max();
+    for (start, name, tx_path) in found {
         let ch_path = dir.join(name.replace("txl-", "chg-").replace(".xwlt", ".xwlc"));
+        // Only the newest segment can be a creation leftover; anywhere else
+        // short or missing files are damage and fail the scan below.
+        if Some(start) == newest && creation_leftover(&tx_path, &ch_path) {
+            if warn {
+                tracing::warn!(
+                    "{name}: segment left by a crash at creation holds no ledgers, skipped"
+                );
+            }
+            continue;
+        }
         let mut tx = File::open(&tx_path).map_err(io)?;
         let mut head = [0u8; 6 + 32];
         tx.read_exact(&mut head).map_err(io)?;
@@ -498,11 +547,6 @@ fn scan_with(dir: &Path, known: &[Dict]) -> Res<Vec<Arc<Segment>>> {
             .iter()
             .map(|c| (le32(c, 0), le32(c, 4), le64(c, 8), le32(c, 16)))
             .collect();
-        let start = name
-            .strip_prefix("txl-")
-            .and_then(|r| r.strip_suffix(".xwlt"))
-            .and_then(|f| f.parse::<u32>().ok())
-            .ok_or(format!("{name}: segment name has no ledger sequence"))?;
         let tx_len = tx.metadata().map_err(io)?.len();
         let ch_len = ch.metadata().map_err(io)?.len();
         check_index(&name, start, &frames, tx_len, &blocks, ch_len)?;
@@ -708,7 +752,7 @@ impl HistoryReader {
             .iter()
             .filter_map(|s| s.dict.clone())
             .collect();
-        let fresh = Arc::new(scan_with(&self.dir, &known)?);
+        let fresh = Arc::new(scan_with(&self.dir, &known, false)?);
         *self.segments.write().unwrap_or_else(|p| p.into_inner()) = fresh;
         self.refresh_cold()
     }
@@ -736,39 +780,23 @@ impl HistoryReader {
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return Ok(()),
         };
-        // Reload only when the number of manifests changed, and then only
-        // the new ones: segments and partitions already open carry over as is.
-        let (mut names, mut parts) = (0, 0);
-        if let Ok(d) = fs::read_dir(&self.dir) {
-            for e in d.filter_map(|e| e.ok()) {
-                let n = e.file_name();
-                let n = n.to_string_lossy();
-                if n.ends_with(".json") {
-                    if n.starts_with("cold-") {
-                        names += 1;
-                    } else if n.starts_with("coldidx-") {
-                        parts += 1;
-                    }
-                }
-            }
-        }
+        // Both scans take what is already open as is and read only what is
+        // new or was replaced under the same first ledger. A scan that fails
+        // returns here, and the set already open stays.
+        //
         // Indexes are read before segments but installed after them. A group
         // is published data first and index manifest last, so everything
         // a new index covers is already in place by the time segments are read,
         // and the API range never runs ahead of the data.
         let ix = self.cold_index();
-        let fresh_ix = if parts != ix.parts() {
-            Some(crate::coldindex::ColdIndexes::open_with(&self.dir, &ix)?)
-        } else {
-            None
-        };
+        let fresh_ix = crate::coldindex::ColdIndexes::open_with(&self.dir, &ix)?;
         let cold = self.cold();
-        if fresh_ix.is_some() || names != cold.segments().len() {
-            *self.cold.write().unwrap_or_else(|p| p.into_inner()) =
-                Arc::new(crate::cold::Cold::open_with(&self.dir, &cold)?);
+        let fresh = crate::cold::Cold::open_with(&self.dir, &cold)?;
+        if !fresh.same_segments(&cold) {
+            *self.cold.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(fresh);
         }
-        if let Some(fresh) = fresh_ix {
-            *self.cold_index.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(fresh);
+        if !fresh_ix.same_parts(&ix) {
+            *self.cold_index.write().unwrap_or_else(|p| p.into_inner()) = Arc::new(fresh_ix);
         }
         Ok(())
     }
@@ -975,8 +1003,10 @@ impl HistoryReader {
     }
 
     /// Rewrites the changes of the segment starting at `first` into format 3:
-    /// writes `*.new` alongside, then reads every ledger back and compares it
-    /// byte for byte with the original. `swap_changes` replaces the files. Returns
+    /// writes `*.part` alongside, then reads every ledger back and compares it
+    /// byte for byte with the original. Only a pair that passed is renamed to
+    /// `*.new`, so a `.new` pair is always complete and verified; a failed
+    /// run leaves nothing. `swap_changes` replaces the files. Returns
     /// the size of the old and new changes data.
     pub fn convert_changes(&self, first: u32, group: u32, level: i32) -> Res<(u64, u64)> {
         let segs = self.segments();
@@ -997,10 +1027,44 @@ impl HistoryReader {
             ch_path.with_extension("xwlc.new"),
             ch_path.with_extension("xwlc.idx.new"),
         );
-        let _ = fs::remove_file(&new_path);
-        let _ = fs::remove_file(&new_idx);
-        let mut ch = create_new(&new_path, CH_MAGIC_DELTA)?;
-        let mut idx = create_new(&new_idx, CH_IDX_MAGIC)?;
+        let (part_path, part_idx) = (
+            ch_path.with_extension("xwlc.part"),
+            ch_path.with_extension("xwlc.idx.part"),
+        );
+        for p in [&new_path, &new_idx, &part_path, &part_idx] {
+            let _ = fs::remove_file(p);
+        }
+        if let Err(e) = self.write_converted(s, prev, last, group, level, &part_path, &part_idx) {
+            let _ = fs::remove_file(&part_path);
+            let _ = fs::remove_file(&part_idx);
+            return Err(e);
+        }
+        let old = fs::metadata(&ch_path).map_or(0, |m| m.len());
+        let new = fs::metadata(&part_path).map_or(0, |m| m.len());
+        // The index first: `history-swap` looks for the data file's `.new` name,
+        // which then appears only once the pair is whole.
+        fs::rename(&part_idx, &new_idx).map_err(io)?;
+        fs::rename(&part_path, &new_path).map_err(io)?;
+        sync_dir(&self.dir)?;
+        Ok((old, new))
+    }
+
+    /// Writes the format 3 changes of segment `s` into `new_path` and its index
+    /// `new_idx`, and verifies them against the original ledgers.
+    #[allow(clippy::too_many_arguments)]
+    fn write_converted(
+        &self,
+        s: &Segment,
+        prev: &Arc<PrevAt>,
+        last: u32,
+        group: u32,
+        level: i32,
+        new_path: &Path,
+        new_idx: &Path,
+    ) -> Res<()> {
+        let first = s.start;
+        let mut ch = create_new(new_path, CH_MAGIC_DELTA)?;
+        let mut idx = create_new(new_idx, CH_IDX_MAGIC)?;
         let mut offset = CH_MAGIC.len() as u64;
         let mut pending: Vec<(u32, Vec<u8>)> = Vec::new();
         let mut write = |pending: &mut Vec<(u32, Vec<u8>)>| -> Res<()> {
@@ -1052,10 +1116,10 @@ impl HistoryReader {
                 tx: File::open(&s.tx_path).map_err(io)?,
                 dict: s.dict.clone(),
                 frames: s.frames.clone(),
-                ch: File::open(&new_path).map_err(io)?,
+                ch: File::open(new_path).map_err(io)?,
                 delta: true,
                 blocks: {
-                    let raw = fs::read(&new_idx).map_err(io)?;
+                    let raw = fs::read(new_idx).map_err(io)?;
                     raw[6..]
                         .as_chunks::<CH_ENTRY>()
                         .0
@@ -1081,9 +1145,7 @@ impl HistoryReader {
                 return Err(format!("ledger {seq}: differs in format 3, swap cancelled"));
             }
         }
-        let old = fs::metadata(&ch_path).map_or(0, |m| m.len());
-        let new = fs::metadata(&new_path).map_or(0, |m| m.len());
-        Ok((old, new))
+        Ok(())
     }
 
     /// Replaces a segment's changes with the ones prepared by `convert_changes`,
@@ -1113,8 +1175,10 @@ impl HistoryReader {
 
     /// Finishes change swaps that were interrupted midway.
     pub fn recover_swaps(dir: &Path) -> Res<usize> {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Ok(0);
+        let entries = match fs::read_dir(dir) {
+            Ok(d) => d,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
         };
         let mut done = 0;
         for e in entries {
@@ -1302,6 +1366,112 @@ mod tests {
         r.refresh_cold_every(std::time::Duration::ZERO).unwrap();
         assert_eq!((r.cold().first(), r.cold().last()), (Some(500), Some(503)));
         assert!(r.get_txs(502).unwrap().is_some());
+    }
+
+    /// A cold segment replaced under the same first ledger: the number of
+    /// manifests is the same, the segment is not.
+    #[test]
+    fn cold_replaced_under_the_same_first_ledger_is_picked_up() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::cold::write(
+            dir.path(),
+            &crate::cold::tests::chain(500, 4),
+            crate::cold::Kinds::Explicit,
+        )
+        .unwrap();
+        let r = HistoryReader::open(dir.path()).unwrap();
+        assert_eq!(r.cold().last(), Some(503));
+        r.refresh_cold_every(std::time::Duration::ZERO).unwrap();
+        let before = r.cold();
+        r.refresh_cold_every(std::time::Duration::ZERO).unwrap();
+        assert!(Arc::ptr_eq(&before, &r.cold()), "nothing changed");
+        crate::cold::write(
+            dir.path(),
+            &crate::cold::tests::chain(500, 6),
+            crate::cold::Kinds::Explicit,
+        )
+        .unwrap();
+        r.refresh_cold_every(std::time::Duration::ZERO).unwrap();
+        assert_eq!((r.cold().first(), r.cold().last()), (Some(500), Some(505)));
+        assert!(r.get_txs(505).unwrap().is_some());
+    }
+
+    /// A crash right after a segment is created leaves files that are empty,
+    /// short or not all there. The reader skips such a newest segment and the
+    /// writer replaces it; damage anywhere else still fails.
+    #[test]
+    fn segment_left_by_a_crash_at_creation_does_not_block_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = HistoryWriter::create(dir.path(), 1, 4, 3, 19, None, false).unwrap();
+        for s in 1..=4 {
+            w.append(s, ledger(s).encode(), None).unwrap();
+        }
+        w.finish().unwrap();
+        let tx = dir.path().join("txl-0000000005.xwlt");
+        // Only the first file exists, and it is empty.
+        fs::write(&tx, b"").unwrap();
+        assert_eq!(HistoryReader::open(dir.path()).unwrap().last(), Some(4));
+        // All four exist, the changes index is shorter than its header.
+        fs::write(&tx, [TX_MAGIC.as_slice(), NO_DICT.as_slice()].concat()).unwrap();
+        fs::write(tx.with_extension("xwlt.idx"), TX_IDX_MAGIC).unwrap();
+        fs::write(dir.path().join("chg-0000000005.xwlc"), CH_MAGIC).unwrap();
+        fs::write(dir.path().join("chg-0000000005.xwlc.idx"), b"XW").unwrap();
+        let r = HistoryReader::open(dir.path()).unwrap();
+        assert_eq!(r.segments_info(), vec![(1, 4, false)]);
+        r.refresh().unwrap();
+        // The writer replaces the leftover.
+        let mut w = HistoryWriter::create(dir.path(), 5, 4, 3, 19, None, false).unwrap();
+        w.append(5, ledger(5).encode(), None).unwrap();
+        w.finish().unwrap();
+        assert_eq!(r.get(5).unwrap().unwrap(), ledger(5).encode());
+
+        // The same damage in a segment that is not the newest is an error.
+        fs::write(dir.path().join("chg-0000000001.xwlc.idx"), b"XW").unwrap();
+        assert!(HistoryReader::open(dir.path()).is_err());
+        // And so is a newest segment that holds changes data.
+        for f in ["txl-0000000005.xwlt", "txl-0000000005.xwlt.idx"] {
+            fs::remove_file(dir.path().join(f)).unwrap();
+        }
+        for f in ["chg-0000000005.xwlc", "chg-0000000005.xwlc.idx"] {
+            fs::remove_file(dir.path().join(f)).unwrap();
+        }
+        assert!(HistoryReader::open(dir.path()).is_err());
+        // A path that is not a directory is an error, not an empty history.
+        assert!(HistoryReader::open(&dir.path().join("txl-0000000001.xwlt")).is_err());
+    }
+
+    /// A conversion that fails leaves no `.new` pair, so `swap_changes` has
+    /// nothing to install; one that passes leaves the whole pair.
+    #[test]
+    fn failed_conversion_leaves_nothing_to_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = HistoryWriter::create(dir.path(), 10, 4, 3, 19, None, false).unwrap();
+        for s in 10..20 {
+            w.append(s, evolving(s).encode(), None).unwrap();
+        }
+        w.finish().unwrap();
+        // Previous versions stop being available half way through the segment.
+        let failing: Arc<PrevAt> = Arc::new(|k: &[u8; 32], at: u32| -> Res<Option<Vec<u8>>> {
+            if at >= 15 {
+                return Err("previous version unavailable".into());
+            }
+            Ok((*k == [1; 32] && at >= 9).then(|| object(at, 1)))
+        });
+        let ch = dir.path().join("chg-0000000010.xwlc");
+        let exts = ["xwlc.new", "xwlc.idx.new", "xwlc.part", "xwlc.idx.part"];
+        let r = HistoryReader::open(dir.path()).unwrap().with_prev(failing);
+        assert!(r.convert_changes(10, 4, 19).is_err());
+        for e in exts {
+            assert!(!ch.with_extension(e).exists(), "{e}");
+        }
+        assert!(HistoryReader::swap_changes(dir.path(), 10).is_err());
+        let r = HistoryReader::open(dir.path())
+            .unwrap()
+            .with_prev(prev_versions());
+        r.convert_changes(10, 4, 19).unwrap();
+        for e in exts {
+            assert_eq!(ch.with_extension(e).exists(), e.ends_with("new"), "{e}");
+        }
     }
 
     #[test]

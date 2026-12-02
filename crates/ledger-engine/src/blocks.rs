@@ -226,6 +226,14 @@ fn scan(dir: &Path) -> Result<Vec<Arc<Segment>>, String> {
                 len: u32::from_le_bytes([c[16], c[17], c[18], c[19]]),
             })
             .collect::<Vec<_>>();
+        // The index comes from disk: a block with no ledgers or a range past
+        // u32 would overflow the range arithmetic in `find` and `last`.
+        if blocks
+            .iter()
+            .any(|b| b.count == 0 || b.first.checked_add(b.count).is_none())
+        {
+            return Err(format!("{}: block index is corrupt", path.display()));
+        }
         let mut file = File::open(&path).map_err(io)?;
         let mut magic = [0u8; 6];
         file.read_exact(&mut magic).map_err(io)?;
@@ -237,6 +245,36 @@ fn scan(dir: &Path) -> Result<Vec<Arc<Segment>>, String> {
     }
     segments.sort_by_key(|s| s.blocks.first().map_or(u32::MAX, |r| r.first));
     Ok(segments)
+}
+
+/// The record of ledger `sequence` in a decompressed block. The block comes
+/// from disk, so every offset is checked.
+fn record(raw: &[u8], sequence: u32) -> Result<Vec<u8>, String> {
+    let truncated = || "block truncated".to_string();
+    let u32_at = |at: usize| -> Result<u32, String> {
+        raw.get(at..at.saturating_add(4))
+            .map(|x| u32::from_le_bytes([x[0], x[1], x[2], x[3]]))
+            .ok_or_else(truncated)
+    };
+    let n = u32_at(0)? as usize;
+    let mut at = n
+        .checked_mul(8)
+        .and_then(|x| x.checked_add(4))
+        .filter(|x| *x <= raw.len())
+        .ok_or_else(truncated)?;
+    for i in 0..n {
+        let seq = u32_at(4 + i * 8)?;
+        let len = u32_at(8 + i * 8)? as usize;
+        let end = at
+            .checked_add(len)
+            .filter(|e| *e <= raw.len())
+            .ok_or_else(truncated)?;
+        if seq == sequence {
+            return Ok(raw[at..end].to_vec());
+        }
+        at = end;
+    }
+    Err(format!("ledger {sequence} missing from its block"))
 }
 
 impl BlockReader {
@@ -310,21 +348,7 @@ impl BlockReader {
             return Ok(None);
         };
         let raw = self.block(&segment.file, b)?;
-        let n = u32::from_le_bytes(raw[..4].try_into().map_err(|_| "block")?) as usize;
-        let mut at = 4 + n * 8;
-        for i in 0..n {
-            let h = &raw[4 + i * 8..12 + i * 8];
-            let seq = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
-            let len = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as usize;
-            if seq == sequence {
-                return raw
-                    .get(at..at + len)
-                    .map(|s| Some(s.to_vec()))
-                    .ok_or_else(|| "block truncated".into());
-            }
-            at += len;
-        }
-        Err(format!("ledger {sequence} missing from its block"))
+        record(&raw, sequence).map(Some)
     }
 
     /// A decompressed block, from the cache or from disk.
@@ -336,6 +360,18 @@ impl BlockReader {
         };
         if let Some(r) = cached(&self.cache.lock().unwrap_or_else(|p| p.into_inner())) {
             return Ok(r);
+        }
+        // The length comes from the index on disk: check it against the file
+        // before allocating.
+        let size = file.metadata().map_err(io)?.len();
+        if b.offset
+            .checked_add(u64::from(b.len))
+            .is_none_or(|end| end > size)
+        {
+            return Err(format!(
+                "block from ledger {} is outside its segment file",
+                b.first
+            ));
         }
         let mut zst = vec![0u8; b.len as usize];
         file.read_exact_at(&mut zst, b.offset).map_err(io)?;
@@ -420,6 +456,39 @@ mod tests {
         w.finish().unwrap();
         assert!(BlockWriter::create(dir.path(), 5, 4, 3, None).is_err());
         assert_eq!(BlockReader::open(dir.path()).unwrap().last(), Some(5));
+    }
+
+    #[test]
+    fn damaged_blocks_are_errors_not_panics() {
+        // Shorter than the count, a table of contents longer than the block,
+        // a record past the end, and a ledger the block does not hold.
+        assert!(record(&[1, 0], 5).is_err());
+        assert!(record(&u32::MAX.to_le_bytes(), 5).is_err());
+        let mut raw = 1u32.to_le_bytes().to_vec();
+        raw.extend(5u32.to_le_bytes());
+        raw.extend(100u32.to_le_bytes());
+        raw.push(7);
+        assert!(record(&raw, 5).is_err());
+        raw[8..12].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(record(&raw, 5).unwrap(), vec![7]);
+        assert!(record(&raw, 6).is_err());
+
+        // An index entry pointing past the end of the segment file.
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = BlockWriter::create(dir.path(), 5, 4, 3, None).unwrap();
+        w.append(5, vec![5]).unwrap();
+        w.finish().unwrap();
+        let idx = dir.path().join("blk-0000000005.xwlb.idx");
+        let mut b = fs::read(&idx).unwrap();
+        let n = b.len();
+        b[n - 4..].copy_from_slice(&u32::MAX.to_le_bytes());
+        fs::write(&idx, &b).unwrap();
+        let r = BlockReader::open(dir.path()).unwrap();
+        assert!(r.get(5).unwrap_err().contains("outside its segment file"));
+        // A block with no ledgers is refused when the directory is opened.
+        b[n - 16..n - 12].copy_from_slice(&0u32.to_le_bytes());
+        fs::write(&idx, &b).unwrap();
+        assert!(BlockReader::open(dir.path()).is_err());
     }
 
     #[test]

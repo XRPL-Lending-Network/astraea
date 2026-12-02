@@ -6,7 +6,9 @@
 //! Files of the partition whose first ledger is F: `coldidx-F.xtxh`, `coldidx-F.xacc`,
 //! `coldidx-F.lgr` (`XWLH\0\1`, u32 count, then the header hash and sequence
 //! in ascending hash order) and the manifest `coldidx-F.json`, written last via
-//! a temporary file and rename. They are read from disk (`txindex::TxHashFile`,
+//! a temporary file and rename. The files are written and checked under `.new`
+//! names; a partition being replaced loses its manifest first, so a build that
+//! stops half way leaves no partition, not a broken one. They are read from disk (`txindex::TxHashFile`,
 //! `AccountFile`). Memory holds only the per-ledger start offsets, a sparse
 //! account directory and a sparse table of ledger hashes (every `LGR_SPARSE`-th);
 //! for the full history that is tens of megabytes rather than gigabytes.
@@ -23,7 +25,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use witness_core::sha512_half;
 
-use crate::cold::{Cold, sync_write};
+use crate::cold::{Cold, Stamp, sync_write};
 use crate::index::{AccountId, entries};
 use crate::state::TxPosition;
 use crate::txindex::{
@@ -110,22 +112,45 @@ pub fn build(dir: &Path, cold: &Cold, first: u32, last: u32) -> Res<Value> {
         lgr.extend(s.to_le_bytes());
     }
     let [pt, pa, pl, pm] = names(dir, first);
-    sync_write(&pt, &xtxh)?;
-    sync_write(&pa, &xacc)?;
-    sync_write(&pl, &lgr)?;
-    // Every transaction must be found through the file before the manifest is published.
-    let tf = TxHashFile::open(&pt)?;
-    for seq in first..=last {
-        let l = cold.ledger(seq, false)?.ok_or("ledger disappeared")?;
-        for (p, (tx, _)) in l.transactions.iter().enumerate() {
-            let id = witness_core::shamap::tx_id(tx);
-            if !tf.candidates(&id)?.contains(&(seq, p as u32)) {
-                return Err(format!(
-                    "transaction {} not found in XTXH",
-                    hex::encode_upper(id)
-                ));
+    // Written and checked under `.new` names: a partition already published
+    // under this first ledger stays intact until the new one has passed.
+    let staged = ["xtxh", "xacc", "lgr"].map(|e| dir.join(format!("coldidx-{first:010}.{e}.new")));
+    let stage = || -> Res<()> {
+        sync_write(&staged[0], &xtxh)?;
+        sync_write(&staged[1], &xacc)?;
+        sync_write(&staged[2], &lgr)?;
+        // Every transaction must be found through the file before it is published.
+        let tf = TxHashFile::open(&staged[0])?;
+        for seq in first..=last {
+            let l = cold.ledger(seq, false)?.ok_or("ledger disappeared")?;
+            for (p, (tx, _)) in l.transactions.iter().enumerate() {
+                let id = witness_core::shamap::tx_id(tx);
+                if !tf.candidates(&id)?.contains(&(seq, p as u32)) {
+                    return Err(format!(
+                        "transaction {} not found in XTXH",
+                        hex::encode_upper(id)
+                    ));
+                }
             }
         }
+        Ok(())
+    };
+    if let Err(e) = stage() {
+        for p in &staged {
+            let _ = fs::remove_file(p);
+        }
+        return Err(e);
+    }
+    // The old manifest goes before the files it describes are replaced, so a
+    // crash between the renames leaves no partition rather than a manifest
+    // that names other files.
+    match fs::remove_file(&pm) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io(e)),
+        _ => {}
+    }
+    fs::File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
+    for (new, to) in staged.iter().zip([&pt, &pa, &pl]) {
+        fs::rename(new, to).map_err(io)?;
     }
     let file =
         |b: &[u8]| json!({"bytes": b.len(), "sha512half": hex::encode_upper(sha512_half(b))});
@@ -156,10 +181,14 @@ pub struct ColdIndex {
     lgr_sparse: Vec<[u8; 32]>,
     /// Bytes of its files, from the manifest.
     bytes: u64,
+    /// The manifest file this partition was read from.
+    stamp: Stamp,
 }
 
 impl ColdIndex {
-    fn open(dir: &Path, m: &Value) -> Res<ColdIndex> {
+    /// The partition of manifest `m`; `None` when the sizes of its files are
+    /// not the manifest's (replaced or damaged files).
+    fn open(dir: &Path, m: &Value, stamp: Stamp) -> Res<Option<ColdIndex>> {
         let num = |k: &str| m[k].as_u64().and_then(|v| u32::try_from(v).ok());
         let (Some(first), Some(last)) = (num("first"), num("last")) else {
             return Err(corrupt("range in the manifest"));
@@ -168,7 +197,10 @@ impl ColdIndex {
         for (p, k) in [(&pt, "xtxh"), (&pa, "xacc"), (&pl, "lgr")] {
             let len = fs::metadata(p).map_err(io)?.len();
             if Some(len) != m["files"][k]["bytes"].as_u64() {
-                return Err(corrupt(format!("wrong size of {k}")));
+                tracing::warn!(
+                    "cold history index {first}: wrong size of {k}, the partition is skipped"
+                );
+                return Ok(None);
             }
         }
         let tx = TxHashFile::open(&pt).map_err(corrupt)?;
@@ -194,7 +226,7 @@ impl ColdIndex {
         let bytes = m["files"]
             .as_object()
             .map_or(0, |f| f.values().filter_map(|v| v["bytes"].as_u64()).sum());
-        Ok(ColdIndex {
+        Ok(Some(ColdIndex {
             first,
             last,
             tx,
@@ -202,7 +234,8 @@ impl ColdIndex {
             lgr,
             lgr_sparse,
             bytes,
-        })
+            stamp,
+        }))
     }
 
     fn ledger_by_hash(&self, h: &[u8; 32]) -> Res<Option<u32>> {
@@ -239,12 +272,20 @@ impl ColdIndexes {
         ColdIndexes::open_with(dir, &ColdIndexes::default())
     }
 
-    /// Like `open`, but partitions already open in `prev` are taken from there
-    /// without reading, so publishing a new partition does not reread the others.
+    /// Like `open`, but partitions already open in `prev` whose manifest file
+    /// has not changed are taken from there without reading, so publishing a
+    /// new partition does not reread the others. A partition rebuilt under the
+    /// same first ledger is read again.
     pub fn open_with(dir: &Path, prev: &ColdIndexes) -> Res<ColdIndexes> {
         let mut parts = Vec::new();
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Ok(ColdIndexes::default());
+        let entries = match fs::read_dir(dir) {
+            Ok(d) => d,
+            // No directory yet means no indexes; any other failure must not
+            // pass for an empty set.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(ColdIndexes::default());
+            }
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
         };
         for e in entries {
             let p = e.map_err(io)?.path();
@@ -255,10 +296,16 @@ impl ColdIndexes {
             if !(name.starts_with("coldidx-") && name.ends_with(".json")) {
                 continue;
             }
+            let stamp = match Stamp::of(&p, &p.with_extension("xtxh")) {
+                Ok(s) => s,
+                // Removed since the directory was listed: no manifest, no partition.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io(e)),
+            };
             let known = name["coldidx-".len()..name.len() - ".json".len()]
                 .parse::<u32>()
                 .ok()
-                .and_then(|f| prev.parts.iter().find(|x| x.first == f));
+                .and_then(|f| prev.parts.iter().find(|x| x.first == f && x.stamp == stamp));
             if let Some(x) = known {
                 parts.push(x.clone());
                 continue;
@@ -267,7 +314,9 @@ impl ColdIndexes {
             if m["format"] != "astraea-coldidx/1" {
                 return Err(corrupt(format!("{name}: unknown format")));
             }
-            parts.push(Arc::new(ColdIndex::open(dir, &m)?));
+            if let Some(x) = ColdIndex::open(dir, &m, stamp)? {
+                parts.push(Arc::new(x));
+            }
         }
         parts.sort_by_key(|p| p.first);
         if parts.windows(2).any(|w| w[1].first <= w[0].last) {
@@ -278,6 +327,17 @@ impl ColdIndexes {
 
     pub fn parts(&self) -> usize {
         self.parts.len()
+    }
+
+    /// Whether `other` holds exactly the same open partitions, as after an
+    /// `open_with` that found nothing new or replaced.
+    pub fn same_parts(&self, other: &ColdIndexes) -> bool {
+        self.parts.len() == other.parts.len()
+            && self
+                .parts
+                .iter()
+                .zip(&other.parts)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
     }
 
     /// Bytes of all partitions on disk.
@@ -418,5 +478,49 @@ mod tests {
         }
         assert_eq!(ix.ledger_by_hash(&[7; 32]).unwrap(), None);
         assert!(build(dir.path(), &cold, 99, 105).is_err());
+    }
+
+    #[test]
+    fn partition_rebuilt_under_the_same_first_ledger_is_reread() {
+        let dir = tempfile::tempdir().unwrap();
+        let ls = chain(100, 60);
+        write(dir.path(), &ls, Kinds::Explicit).unwrap();
+        let cold = Cold::open(dir.path()).unwrap();
+        build(dir.path(), &cold, 100, 129).unwrap();
+        let first = ColdIndexes::open(dir.path()).unwrap();
+        assert!(
+            ColdIndexes::open_with(dir.path(), &first)
+                .unwrap()
+                .same_parts(&first)
+        );
+        // Same first ledger, longer range: the count of manifests is unchanged.
+        build(dir.path(), &cold, 100, 159).unwrap();
+        let ix = ColdIndexes::open_with(dir.path(), &first).unwrap();
+        assert!(!ix.same_parts(&first));
+        assert_eq!((ix.parts[0].first, ix.parts[0].last), (100, 159));
+        let h = ls[59].header().unwrap();
+        assert_eq!(ix.ledger_by_hash(&h.hash()).unwrap(), Some(159));
+        // A failed build leaves the published partition as it was and no
+        // `.new` files.
+        assert!(build(dir.path(), &cold, 100, 200).is_err());
+        let kept = ColdIndexes::open(dir.path()).unwrap();
+        assert_eq!((kept.parts[0].first, kept.parts[0].last), (100, 159));
+        assert!(fs::read_dir(dir.path()).unwrap().all(|e| {
+            let n = e.unwrap().file_name().to_string_lossy().into_owned();
+            !n.ends_with(".new") && !n.ends_with(".tmp")
+        }));
+        // A build that stopped between the renames: the manifest is gone, the
+        // directory opens without the partition.
+        fs::remove_file(names(dir.path(), 100)[3].clone()).unwrap();
+        assert_eq!(ColdIndexes::open(dir.path()).unwrap().parts(), 0);
+        // Files of another size under an old manifest cost that partition only.
+        build(dir.path(), &cold, 100, 159).unwrap();
+        let lgr = names(dir.path(), 100)[2].clone();
+        let mut b = fs::read(&lgr).unwrap();
+        b.push(0);
+        fs::write(&lgr, b).unwrap();
+        assert_eq!(ColdIndexes::open(dir.path()).unwrap().parts(), 0);
+        // A path that is not a directory is an error, not an empty set.
+        assert!(ColdIndexes::open(&lgr).is_err());
     }
 }

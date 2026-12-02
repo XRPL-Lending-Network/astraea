@@ -321,6 +321,78 @@ fn names(dir: &Path, first: u32) -> [PathBuf; 4] {
     ["astj", "asix", "kinds", "json"].map(|e| dir.join(format!("cold-{first:010}.{e}")))
 }
 
+/// Identity of a segment or index partition on disk, from its manifest file
+/// and its first data file. One replaced under the same first ledger gets
+/// new files, so a reload tells it from the one already open without reading
+/// it. The data file is part of it because the new one exists next to the old
+/// one before the rename and so cannot reuse its inode, while a manifest
+/// removed and written again can.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Stamp {
+    ino: u64,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    data: Option<u64>,
+}
+
+impl Stamp {
+    pub(crate) fn of(manifest: &Path, data: &Path) -> std::io::Result<Stamp> {
+        use std::os::unix::fs::MetadataExt;
+        let m = fs::metadata(manifest)?;
+        Ok(Stamp {
+            ino: m.ino(),
+            len: m.len(),
+            modified: m.modified().ok(),
+            data: fs::metadata(data).ok().map(|d| d.ino()),
+        })
+    }
+}
+
+/// Range and kinds mode of a manifest in a format this build reads.
+fn manifest_range(m: &Value, name: &str) -> Res<(u32, u32, Kinds)> {
+    if ![FORMAT, FORMAT_ALL_PATCHES]
+        .map(Value::from)
+        .contains(&m["format"])
+        || !["ASTJ5", "ASTJ6"].map(Value::from).contains(&m["payload"])
+    {
+        return Err(corrupt(format!("{name}: unknown format")));
+    }
+    let num = |k: &str| m[k].as_u64().and_then(|v| u32::try_from(v).ok());
+    let (Some(first), Some(last)) = (num("first"), num("last")) else {
+        return Err(corrupt(format!("{name}: range")));
+    };
+    let kinds = match m["change_kinds"].as_str() {
+        Some("explicit") => Kinds::Explicit,
+        Some("not_recorded") => Kinds::NotRecorded,
+        _ => return Err(corrupt(format!("{name}: kinds mode"))),
+    };
+    Ok((first, last, kinds))
+}
+
+/// The first file a manifest lists whose size on disk is not the manifest's.
+fn mismatch(m: &Value, paths: &[PathBuf; 4]) -> Res<Option<&'static str>> {
+    for (i, k) in listed(m) {
+        let len = fs::metadata(&paths[i]).map_err(io)?.len();
+        if Some(len) != m["files"][k]["bytes"].as_u64() {
+            return Ok(Some(k));
+        }
+    }
+    Ok(None)
+}
+
+/// The manifest an interrupted `recode` left in its staging directory next to
+/// the archive, if the files in place are the ones it describes. Returns the
+/// staging directory and the manifest.
+fn staged_manifest(paths: &[PathBuf; 4], first: u32, name: &str) -> Option<(PathBuf, Value)> {
+    let real = fs::canonicalize(&paths[0]).ok()?;
+    let staging = real.parent()?.join(format!(".recode-{first:010}"));
+    let bytes = fs::read(&names(&staging, first)[3]).ok()?;
+    let m: Value = serde_json::from_slice(&bytes).ok()?;
+    let fits = manifest_range(&m, name).is_ok_and(|r| r.0 == first)
+        && matches!(mismatch(&m, paths), Ok(None));
+    fits.then_some((staging, m))
+}
+
 /// Removes a file, and its target if it is a link (published segments are
 /// links into the loader's directory). A missing file is not an error.
 fn remove_with_link(p: &Path) -> Res<()> {
@@ -420,13 +492,37 @@ pub fn write_with(dir: &Path, ledgers: &[Ledger], mode: Kinds, limit: BlockLimit
         },
     });
     fs::create_dir_all(dir).map_err(io)?;
-    sync_write(&pa, &archive)?;
-    sync_write(&pk, &kinds)?;
-    // The full check of every block, once; readers then trust the seal.
-    let seal = Pool::open(&pa, 0, 1)
-        .and_then(|p| p.seal(COLD_READERS))
-        .map_err(corrupt)?;
-    sync_write(&pa.with_extension("seal"), &seal_bytes(&seal))?;
+    // Files are written and checked under `.new` names and renamed into place
+    // afterwards, so a failed check never touches a segment already there.
+    let (na, nk, ns) = (
+        pa.with_extension("astj.new"),
+        pk.with_extension("kinds.new"),
+        pa.with_extension("seal.new"),
+    );
+    let stage = || -> Res<()> {
+        sync_write(&na, &archive)?;
+        sync_write(&nk, &kinds)?;
+        // The full check of every block, once; readers then trust the seal.
+        let seal = Pool::open(&na, 0, 1)
+            .and_then(|p| p.seal(COLD_READERS))
+            .map_err(corrupt)?;
+        sync_write(&ns, &seal_bytes(&seal))
+    };
+    if let Err(e) = stage() {
+        for p in [&na, &nk, &ns] {
+            let _ = fs::remove_file(p);
+        }
+        return Err(e);
+    }
+    // Replacing a segment: its manifest goes first, so a crash between the
+    // renames leaves no segment rather than a manifest that names other files.
+    if fs::symlink_metadata(&pm).is_ok() {
+        fs::remove_file(&pm).map_err(io)?;
+        File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
+    }
+    fs::rename(&na, &pa).map_err(io)?;
+    fs::rename(&nk, &pk).map_err(io)?;
+    fs::rename(&ns, pa.with_extension("seal")).map_err(io)?;
     let m = serde_json::to_vec_pretty(&manifest).map_err(|e| e.to_string())?;
     sync_write(&pm, &m)?;
     File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
@@ -453,6 +549,11 @@ pub struct ColdSegment {
     pub kinds: Kinds,
     pub manifest: Value,
     paths: [PathBuf; 4],
+    /// The manifest file this segment was read from.
+    stamp: Stamp,
+    /// Staging directory of an interrupted `recode` whose manifest this
+    /// segment was read through; `finish_recode` completes it.
+    pending: Option<PathBuf>,
     open: Mutex<Option<Arc<Open>>>,
     budget: std::sync::atomic::AtomicUsize,
 }
@@ -464,12 +565,17 @@ impl ColdSegment {
         ColdSegment::scan_with(dir, &[])
     }
 
-    /// Like `scan`, but segments from `prev` (matched by first ledger) are taken
-    /// as is, without reading the manifest.
+    /// Like `scan`, but segments from `prev` whose manifest file has not
+    /// changed are taken as is, without reading the manifest. A segment
+    /// replaced under the same first ledger is read again.
     fn scan_with(dir: &Path, prev: &[Arc<ColdSegment>]) -> Res<Vec<Arc<ColdSegment>>> {
         let mut out = Vec::new();
-        let Ok(entries) = fs::read_dir(dir) else {
-            return Ok(out);
+        let entries = match fs::read_dir(dir) {
+            Ok(d) => d,
+            // No directory yet means no cold history; any other failure must
+            // not pass for an empty one.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(format!("{}: {e}", dir.display())),
         };
         for e in entries {
             let p = e.map_err(io)?.path();
@@ -480,53 +586,73 @@ impl ColdSegment {
             if !(name.starts_with("cold-") && name.ends_with(".json")) {
                 continue;
             }
+            let stamp = match Stamp::of(&p, &p.with_extension("astj")) {
+                Ok(s) => s,
+                // Removed since the directory was listed: no manifest, no segment.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(io(e)),
+            };
             let known = name["cold-".len()..name.len() - ".json".len()]
                 .parse::<u32>()
                 .ok()
-                .and_then(|f| prev.iter().find(|x| x.first == f));
+                .and_then(|f| prev.iter().find(|x| x.first == f && x.stamp == stamp));
             if let Some(x) = known {
                 out.push(x.clone());
                 continue;
             }
-            let m: Value = serde_json::from_slice(&fs::read(&p).map_err(io)?).map_err(corrupt)?;
-            if ![FORMAT, FORMAT_ALL_PATCHES]
-                .map(Value::from)
-                .contains(&m["format"])
-                || !["ASTJ5", "ASTJ6"].map(Value::from).contains(&m["payload"])
-            {
-                return Err(corrupt(format!("{name}: unknown format")));
+            if let Some(seg) = ColdSegment::load(dir, &p, &name, stamp)? {
+                out.push(Arc::new(seg));
             }
-            let num = |k: &str| m[k].as_u64().and_then(|v| u32::try_from(v).ok());
-            let (Some(first), Some(last)) = (num("first"), num("last")) else {
-                return Err(corrupt(format!("{name}: range")));
-            };
-            let kinds = match m["change_kinds"].as_str() {
-                Some("explicit") => Kinds::Explicit,
-                Some("not_recorded") => Kinds::NotRecorded,
-                _ => return Err(corrupt(format!("{name}: kinds mode"))),
-            };
-            let paths = names(dir, first);
-            for (i, k) in listed(&m) {
-                let len = fs::metadata(&paths[i]).map_err(io)?.len();
-                if Some(len) != m["files"][k]["bytes"].as_u64() {
-                    return Err(corrupt(format!("{name}: wrong size of file {k}")));
-                }
-            }
-            out.push(Arc::new(ColdSegment {
-                first,
-                last,
-                kinds,
-                manifest: m,
-                paths,
-                open: Mutex::new(None),
-                budget: std::sync::atomic::AtomicUsize::new(BLOCK_BUDGET),
-            }));
         }
         out.sort_by_key(|s| s.first);
         if out.windows(2).any(|w| w[1].first <= w[0].last) {
             return Err(corrupt("segments overlap"));
         }
         Ok(out)
+    }
+
+    /// The segment of manifest `p`. `None`, with a warning, when the sizes of
+    /// its files match no manifest: one half-replaced or damaged segment does
+    /// not keep the rest of the directory from opening.
+    fn load(dir: &Path, p: &Path, name: &str, stamp: Stamp) -> Res<Option<ColdSegment>> {
+        let read =
+            || -> Res<Value> { serde_json::from_slice(&fs::read(p).map_err(io)?).map_err(corrupt) };
+        let mut m = read()?;
+        let (first, ..) = manifest_range(&m, name)?;
+        let paths = names(dir, first);
+        let mut pending = None;
+        if let Some(k) = mismatch(&m, &paths)? {
+            if let Some((staging, staged)) = staged_manifest(&paths, first, name) {
+                // `recode` stopped after replacing the archive and before the
+                // manifest: the staged manifest describes the files in place.
+                tracing::warn!(
+                    "{name}: the archive is ahead of its manifest, read through the manifest staged by a recode; if that recode was interrupted, run it again to finish"
+                );
+                m = staged;
+                pending = Some(staging);
+            } else {
+                // The manifest may have been replaced between reading it and
+                // checking the files.
+                let again = read()?;
+                if manifest_range(&again, name)?.0 != first || mismatch(&again, &paths)?.is_some() {
+                    tracing::warn!("{name}: wrong size of file {k}, the segment is skipped");
+                    return Ok(None);
+                }
+                m = again;
+            }
+        }
+        let (_, last, kinds) = manifest_range(&m, name)?;
+        Ok(Some(ColdSegment {
+            first,
+            last,
+            kinds,
+            manifest: m,
+            paths,
+            stamp,
+            pending,
+            open: Mutex::new(None),
+            budget: std::sync::atomic::AtomicUsize::new(BLOCK_BUDGET),
+        }))
     }
 
     /// SHA-512Half of all files, checked against the manifest. Expensive on large
@@ -604,8 +730,13 @@ impl ColdSegment {
     /// archive, seal and manifest are then replaced, each by rename. A reader
     /// that has the segment open keeps the old archive; one that opens it
     /// between the renames finds a seal that doesn't match and checks blocks
-    /// in full. Returns the new manifest.
+    /// in full. A run that stops between the renames leaves the new manifest in
+    /// the staging directory; the segment is then read through it (`load`) and
+    /// the next run finishes the swap. Returns the new manifest.
     pub fn recode(&self, part: usize) -> Res<Value> {
+        if self.finish_recode()? {
+            return Ok(self.manifest.clone());
+        }
         let o = self.opened()?;
         let mut ledgers = Vec::with_capacity((self.last - self.first + 1) as usize);
         for seq in self.first..=self.last {
@@ -649,7 +780,7 @@ impl ColdSegment {
         };
         let m = write_with(&staging, &ledgers, self.kinds, limit)?;
         drop(ledgers);
-        let [na, _, nk, nm] = names(&staging, self.first);
+        let [na, _, nk, _] = names(&staging, self.first);
         if fs::read(&nk).map_err(io)? != fs::read(&self.paths[2]).map_err(io)? {
             let _ = fs::remove_dir_all(&staging);
             return Err(corrupt(format!(
@@ -657,20 +788,51 @@ impl ColdSegment {
                 self.paths[2].display()
             )));
         }
-        let target = |p: &Path| -> Res<PathBuf> { fs::canonicalize(p).map_err(io) };
         fs::rename(&na, &real).map_err(io)?;
+        // On disk before the manifest is replaced: a crash must not keep the
+        // new manifest and lose the new archive.
+        File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
+        self.install_staged(&staging, &real)?;
+        Ok(m)
+    }
+
+    /// Second half of a recode, after the archive `real` was replaced: moves the
+    /// seal and the manifest out of `staging` and removes it.
+    fn install_staged(&self, staging: &Path, real: &Path) -> Res<()> {
+        let [na, _, _, nm] = names(staging, self.first);
+        let dir = real.parent().ok_or("archive without a directory")?;
         let seal = real.with_extension("seal");
-        fs::rename(na.with_extension("seal"), &seal).map_err(io)?;
+        let staged_seal = na.with_extension("seal");
+        // Already moved if an earlier run stopped right after it.
+        if staged_seal.exists() {
+            fs::rename(&staged_seal, &seal).map_err(io)?;
+        }
         if seal != self.seal_path() && fs::symlink_metadata(self.seal_path()).is_err() {
             std::os::unix::fs::symlink(&seal, self.seal_path()).map_err(io)?;
         }
-        fs::rename(&nm, target(&self.paths[3])?).map_err(io)?;
+        let manifest = fs::canonicalize(&self.paths[3]).map_err(io)?;
+        fs::rename(&nm, &manifest).map_err(io)?;
         File::open(dir).and_then(|d| d.sync_all()).map_err(io)?;
-        fs::remove_dir_all(&staging).map_err(io)?;
+        fs::remove_dir_all(staging).map_err(io)?;
         // The new manifest no longer lists the ASIX2 indexes.
         remove_with_link(&self.paths[1])?;
         self.close();
-        Ok(m)
+        Ok(())
+    }
+
+    /// Finishes a recode that stopped after the archive was replaced and
+    /// before the manifest was. Only a segment read through the staged
+    /// manifest has one to finish; returns whether it did.
+    pub fn finish_recode(&self) -> Res<bool> {
+        let Some(staging) = &self.pending else {
+            return Ok(false);
+        };
+        if !names(staging, self.first)[3].exists() {
+            return Ok(false);
+        }
+        let real = fs::canonicalize(&self.paths[0]).map_err(io)?;
+        self.install_staged(staging, &real)?;
+        Ok(true)
     }
 
     /// Removes the ASIX2 indexes of a segment written before 0.3: the
@@ -888,6 +1050,17 @@ impl Cold {
 
     pub fn segments(&self) -> &[Arc<ColdSegment>] {
         &self.segments
+    }
+
+    /// Whether `other` holds exactly the same open segments, as after an
+    /// `open_with` that found nothing new or replaced.
+    pub fn same_segments(&self, other: &Cold) -> bool {
+        self.segments.len() == other.segments.len()
+            && self
+                .segments
+                .iter()
+                .zip(&other.segments)
+                .all(|(a, b)| Arc::ptr_eq(a, b))
     }
 
     pub fn first(&self) -> Option<u32> {
@@ -1525,6 +1698,92 @@ pub(crate) mod tests {
         assert_eq!(next.open_count(), 1);
         next.ledger(11, true).unwrap().unwrap();
         assert_eq!(next.open_count(), 2);
+    }
+
+    #[test]
+    fn segment_replaced_under_the_same_first_ledger_is_reread() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), &chain(20, 5), Kinds::Explicit).unwrap();
+        write(dir.path(), &chain(40, 5), Kinds::Explicit).unwrap();
+        let cold = Cold::open(dir.path()).unwrap();
+        let same = Cold::open_with(dir.path(), &cold).unwrap();
+        assert!(same.same_segments(&cold));
+        // Same first ledger, more ledgers: the count of manifests is unchanged.
+        let ls = chain(20, 8);
+        write(dir.path(), &ls, Kinds::Explicit).unwrap();
+        let next = Cold::open_with(dir.path(), &cold).unwrap();
+        assert!(!next.same_segments(&cold));
+        assert!(!Arc::ptr_eq(&next.segments()[0], &cold.segments()[0]));
+        assert!(Arc::ptr_eq(&next.segments()[1], &cold.segments()[1]));
+        assert_eq!(next.segments()[0].last, 27);
+        assert_eq!(next.ledger(27, true).unwrap().unwrap(), ls[7]);
+        // No `.new` or temporary files are left behind.
+        assert!(fs::read_dir(dir.path()).unwrap().all(|e| {
+            let n = e.unwrap().file_name().to_string_lossy().into_owned();
+            !n.ends_with(".new") && !n.ends_with(".tmp")
+        }));
+    }
+
+    /// A recode that stopped after replacing the archive: the directory
+    /// opens through the staged manifest and the next run finishes the swap.
+    #[test]
+    fn interrupted_recode_opens_and_is_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let ls = chain_with_txs(800, 30);
+        let limit = BlockLimit {
+            ledgers: 8,
+            raw: 1 << 20,
+            part: 0,
+        };
+        write_with(dir.path(), &ls, Kinds::Explicit, limit).unwrap();
+        write(dir.path(), &chain(900, 4), Kinds::Explicit).unwrap();
+        let staging = dir.path().join(".recode-0000000800");
+        let staged = BlockLimit { part: 300, ..limit };
+        write_with(&staging, &ls, Kinds::Explicit, staged).unwrap();
+        let [archive, _, _, manifest] = names(dir.path(), 800);
+        fs::rename(&names(&staging, 800)[0], &archive).unwrap();
+        let old = fs::read(&manifest).unwrap();
+
+        let cold = Cold::open(dir.path()).unwrap();
+        assert_eq!(cold.segments().len(), 2);
+        let seg = &cold.segments()[0];
+        assert!(seg.in_parts());
+        for l in &ls {
+            let seq = l.header().unwrap().sequence;
+            assert_eq!(cold.ledger(seq, true).unwrap().unwrap(), *l);
+        }
+        assert_eq!(fs::read(&manifest).unwrap(), old, "opening changes nothing");
+        assert!(seg.finish_recode().unwrap());
+        assert!(!staging.exists());
+        assert!(!seg.finish_recode().unwrap());
+        let again = Cold::open(dir.path()).unwrap();
+        assert!(again.segments()[0].in_parts());
+        again.segments()[0].verify_files().unwrap();
+        assert!(!again.segments()[0].finish_recode().unwrap());
+        assert_eq!(again.ledger(815, true).unwrap().unwrap(), ls[15]);
+    }
+
+    /// Files that match no manifest cost that one segment, not the directory.
+    #[test]
+    fn segment_with_wrong_file_size_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), &chain(20, 5), Kinds::Explicit).unwrap();
+        write(dir.path(), &chain(40, 5), Kinds::Explicit).unwrap();
+        let archive = names(dir.path(), 20)[0].clone();
+        let mut b = fs::read(&archive).unwrap();
+        b.push(0);
+        fs::write(&archive, b).unwrap();
+        let cold = Cold::open(dir.path()).unwrap();
+        assert_eq!((cold.first(), cold.last()), (Some(40), Some(44)));
+        assert!(cold.ledger(22, false).unwrap().is_none());
+        // A path that is not a directory is an error, not an empty history.
+        assert!(Cold::open(&archive).is_err());
+        assert!(
+            Cold::open(&dir.path().join("absent"))
+                .unwrap()
+                .first()
+                .is_none()
+        );
     }
 
     #[test]
