@@ -214,6 +214,39 @@ pub fn fields(buf: &[u8]) -> Result<Vec<Field<'_>>, Error> {
     Ok(out)
 }
 
+/// Splits a signed top-level object (a validation or a manifest) into fields
+/// and requires the canonical form xrpld produces: every field header in its
+/// shortest encoding, fields in ascending (type, field) order, none repeated.
+/// Without this one signed statement has many byte forms (a second Signature,
+/// reordered or padded fields), and which duplicate counts is ambiguous.
+pub fn canonical_fields(buf: &[u8]) -> Result<Vec<Field<'_>>, Error> {
+    let out = fields(buf)?;
+    let mut prev: Option<(u16, u16)> = None;
+    for f in &out {
+        let (t, c) = (f.id.type_code, f.id.field_code);
+        // Codes are one byte each on the wire, so the casts do not truncate.
+        let (t8, c8) = (t as u8, c as u8);
+        let (header, n) = match (t < 16, c < 16) {
+            (true, true) => ([(t8 << 4) | c8, 0, 0], 1),
+            (true, false) => ([t8 << 4, c8, 0], 2),
+            (false, true) => ([c8, t8, 0], 2),
+            (false, false) => ([0, t8, c8], 3),
+        };
+        if t == 0 || c == 0 || !f.raw.starts_with(&header[..n]) {
+            return Err(Error::Malformed(format!(
+                "field ({t}, {c}) has a non-canonical header"
+            )));
+        }
+        if prev.is_some_and(|p| p >= (t, c)) {
+            return Err(Error::Malformed(format!(
+                "field ({t}, {c}) is repeated or out of canonical order"
+            )));
+        }
+        prev = Some((t, c));
+    }
+    Ok(out)
+}
+
 /// Array elements from the array's value: every element is an object, whatever
 /// field names it (as in XRPLA's `wire.cpp` and STArray in xrpld). An
 /// element's value is its fields without the end marker.
@@ -453,6 +486,29 @@ mod tests {
         // Vector256 Amendments: type 19, the type code is in the second byte.
         let buf = [0x03, 0x13, 0x00];
         assert_eq!(fields(&buf).unwrap()[0].id, self::fields::AMENDMENTS);
+    }
+
+    #[test]
+    fn canonical_form_is_required_for_signed_objects() {
+        // Flags, LedgerSequence, then a Signature: canonical.
+        let good = [0x22, 0, 0, 0, 1, 0x26, 0, 0, 0, 2, 0x76, 0x01, 0xAA];
+        assert_eq!(canonical_fields(&good).unwrap().len(), 3);
+        // The same Flags field with its field code in a second byte.
+        let padded = [0x20, 0x02, 0, 0, 0, 1];
+        assert_eq!(fields(&padded).unwrap()[0].id, self::fields::FLAGS);
+        assert!(canonical_fields(&padded).is_err());
+        // Type code in a second byte although it fits in the first.
+        let padded = [0x02, 0x02, 0, 0, 0, 1];
+        assert!(canonical_fields(&padded).is_err());
+        // A second Signature.
+        let twice = [0x22, 0, 0, 0, 1, 0x76, 0x01, 0xAA, 0x76, 0x01, 0xBB];
+        assert!(canonical_fields(&twice).is_err());
+        // LedgerSequence before Flags.
+        let swapped = [0x26, 0, 0, 0, 2, 0x22, 0, 0, 0, 1];
+        assert!(canonical_fields(&swapped).is_err());
+        // Large codes in order: Signature, then MasterSignature.
+        let large = [0x76, 0x01, 0xAA, 0x70, 0x12, 0x01, 0xBB];
+        assert!(canonical_fields(&large).is_ok());
     }
 
     #[test]

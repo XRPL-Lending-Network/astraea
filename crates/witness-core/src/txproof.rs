@@ -60,6 +60,10 @@ impl TxProof {
             LedgerHeader::parse(&dec(&self.ledger_header, "header")?).map_err(|e| e.to_string())?;
         let tx = dec(&self.tx, "transaction")?;
         let meta = dec(&self.meta, "metadata")?;
+        // A 256-bit key has 64 nibbles, so no real path is deeper.
+        if self.path.is_empty() || self.path.len() > 64 {
+            return Err("path length is not 1 to 64 levels".into());
+        }
         let mut levels = Vec::with_capacity(self.path.len());
         for level in &self.path {
             if level.len() != 16 {

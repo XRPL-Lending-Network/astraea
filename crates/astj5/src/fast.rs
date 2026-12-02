@@ -569,14 +569,25 @@ impl Prepared {
         let total_raw = parts
             .as_ref()
             .map_or(raw.len(), |(_, s)| s.iter().map(|x| x.2).sum::<usize>());
+        // The raw size of a part comes from the frame header. Tie it to the
+        // compressed bytes that are really there, so that the counts bounded
+        // by `total_raw` below are bounded by the input, not by the header.
+        if let Some((_, spans)) = &parts
+            && spans.iter().any(|&(_, len, raw)| raw > zstd_bound(len))
+        {
+            return Err("part size".into());
+        }
         let mut lr = Read::new(layout_bytes);
         let mut ledgers = vec![];
         let mut first_tx = 0;
+        // Transactions and patches of all ledgers so far: the limit is on the
+        // sum, since the allocations below are sized by the sum.
+        let mut planned = 0;
         for _ in 0..lr.count()? {
             let seq = u32::try_from(lr.var()?).map_err(er)?;
             let nt = lr.count()?;
             // Every transaction takes at least two shapes of a byte each.
-            if nt > total_raw / 4 {
+            if !plan(&mut planned, nt, total_raw) {
                 return Err("TX layout count".into());
             }
             let canonical = v5 && lr.b.get(lr.p) == Some(&2);
@@ -590,7 +601,7 @@ impl Prepared {
                 None
             };
             let patches = lr.count()?;
-            if patches > total_raw / 4 {
+            if !plan(&mut planned, patches, total_raw) {
                 return Err("patch layout count".into());
             }
             ledgers.push(Planned {
@@ -655,6 +666,11 @@ impl Prepared {
             vec![]
         };
         let n_parts = ranges.len();
+        // Sized by a count from the layout: fail instead of aborting if the
+        // allocator refuses.
+        let mut tx_hashes = Vec::new();
+        tx_hashes.try_reserve_exact(first_tx).map_err(er)?;
+        tx_hashes.resize(first_tx, None);
         let mut prepared = Self {
             pool,
             atoms: vec![],
@@ -665,7 +681,7 @@ impl Prepared {
             plans,
             key_hashes: vec![None; keys.len()],
             keys,
-            tx_hashes: vec![None; first_tx],
+            tx_hashes,
             tx_memo: None,
             ledgers,
             shared: Box::new(Shared {
@@ -906,12 +922,21 @@ impl Prepared {
         let mut atoms = std::mem::take(&mut self.atoms);
         let mut docs = std::mem::take(&mut self.docs);
         atoms.reserve(raw.len() / 4);
-        docs.reserve(
-            self.ledgers[range.clone()]
-                .iter()
-                .map(|l| 1 + 2 * (l.txs + l.patches))
-                .sum(),
-        );
+        // Every document takes at least one shape, so the layout cannot ask
+        // for more documents than this part has shapes. Checked before the
+        // reservation: the counts come from the layout, not from this part.
+        let planned_docs = self.ledgers[range.clone()]
+            .iter()
+            .try_fold(0usize, |n, l| {
+                l.txs
+                    .checked_add(l.patches)?
+                    .checked_mul(2)?
+                    .checked_add(1)?
+                    .checked_add(n)
+            })
+            .filter(|&n| n <= shapes.len())
+            .ok_or("document layout count")?;
+        docs.try_reserve(planned_docs).map_err(er)?;
         let mut tree = std::mem::take(&mut self.tree);
         let mut tree_docs = std::mem::take(&mut self.tree_docs);
         let mut c = Compiler {
@@ -1195,6 +1220,23 @@ fn tx_index(meta: &[u8]) -> Option<u32> {
         _ => None,
     }
 }
+/// Upper bound on what `n` bytes of zstd can decode to: a block yields at most
+/// 128 KiB and takes at least three bytes, so 128 KiB per byte is generous.
+fn zstd_bound(n: usize) -> usize {
+    n.saturating_mul(128 << 10)
+}
+/// Adds `n` transactions or patches to the running total `planned` of a block.
+/// Each takes two documents, and a document at least a shape byte and a
+/// context byte: false if the total no longer fits in `total_raw` bytes.
+fn plan(planned: &mut usize, n: usize, total_raw: usize) -> bool {
+    match planned.checked_add(n) {
+        Some(sum) if sum <= total_raw / 4 => {
+            *planned = sum;
+            true
+        }
+        _ => false,
+    }
+}
 /// Encoded-position -> original-position permutation, checked before document compilation.
 fn read_order(r: &mut Read<'_>, n: usize) -> Res<Vec<usize>> {
     match r.byte()? {
@@ -1230,5 +1272,19 @@ mod order_tests {
         for b in [&[1, 0, 0, 2][..], &[1, 0, 1, 3], &[1, 0, 1], &[2]] {
             assert!(read_order(&mut Read::new(b), 3).is_err());
         }
+    }
+    #[test]
+    fn layout_counts_are_bounded_in_total() {
+        // 40 raw bytes hold at most 10 transactions or patches in the whole
+        // block, however they are spread over ledgers.
+        let mut planned = 0;
+        assert!(plan(&mut planned, 6, 40));
+        assert!(plan(&mut planned, 4, 40));
+        assert!(!plan(&mut planned, 1, 40));
+        assert_eq!(planned, 10);
+        assert!(!plan(&mut planned, usize::MAX, 40));
+        // A claimed raw size must fit what the compressed bytes can decode to.
+        assert_eq!(zstd_bound(3), 3 * 128 * 1024);
+        assert_eq!(zstd_bound(usize::MAX), usize::MAX);
     }
 }

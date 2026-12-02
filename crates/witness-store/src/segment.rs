@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use witness_core::sha512_half;
 
 use crate::journal::{Journal, MAGIC};
-use crate::record::Record;
+use crate::record::{MAX_DATA_LEN, Record};
 use crate::seal::{FORMAT, Seal, missing_ranges};
 use crate::{Error, Result};
 
@@ -145,6 +145,8 @@ pub struct SegmentWriter {
     parked: Vec<Lineage>,
     /// How many bytes of torn tail were cut off at startup.
     pub torn_bytes_at_start: u64,
+    /// Oversize records dropped from the warmup buffer.
+    pub warmup_dropped: u64,
 }
 
 impl SegmentWriter {
@@ -196,6 +198,7 @@ impl SegmentWriter {
             lineage,
             parked: Vec::new(),
             torn_bytes_at_start: recovered.torn_bytes,
+            warmup_dropped: 0,
         };
         match open {
             Some(m) => {
@@ -331,6 +334,12 @@ impl SegmentWriter {
             }
             self.open_segment(reference)?;
             for early in std::mem::take(&mut self.warmup) {
+                // The journal refuses an oversize record. Drop that one alone:
+                // returning here would lose the rest of the buffer with it.
+                if early.data.len() > MAX_DATA_LEN {
+                    self.warmup_dropped += 1;
+                    continue;
+                }
                 self.write(&early, reference)?;
             }
             self.write(rec, reference)?;
@@ -457,9 +466,12 @@ impl SegmentWriter {
             &serde_json::to_vec_pretty(&seal)?,
         )?;
 
-        // Only now, with the segment and the seal on disk, is the journal no longer needed.
-        fs::remove_file(self.cfg.dir.join("current.json"))?;
+        // Only now, with the segment and the seal on disk, is the journal no
+        // longer needed. The journal goes first: a crash in between leaves the
+        // description of a sealed segment, which startup cleans up. The other
+        // order would leave a journal with records and no description.
         fs::remove_file(self.journal.path())?;
+        fs::remove_file(self.cfg.dir.join("current.json"))?;
         let (journal, _) = Journal::open(&self.cfg.dir.join("current.xwvj"))?;
         self.journal = journal;
         self.open = None;
@@ -816,6 +828,48 @@ mod tests {
         let w = SegmentWriter::open(cfg(dir.path())).unwrap();
         assert_eq!(w.current(), None, "the sealed journal should be discarded");
         assert!(latest_seal(&dir.path().join("segments")).unwrap().is_some());
+    }
+
+    #[test]
+    fn leftover_description_after_crash_mid_seal_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let meta_copy = {
+            let mut w = SegmentWriter::open(cfg(dir.path())).unwrap();
+            let mut copy = None;
+            'outer: for l in 1000..1300 {
+                let m = fs::read(dir.path().join("current.json")).ok();
+                for n in 0..PER_LEDGER {
+                    if w.append(&rec(l, n)).unwrap().is_some() {
+                        copy = m;
+                        break 'outer;
+                    }
+                }
+            }
+            copy.unwrap()
+        };
+        // Crash after deleting the journal but before deleting the description
+        // of the sealed segment.
+        fs::remove_file(dir.path().join("current.xwvj")).unwrap();
+        fs::write(dir.path().join("current.json"), &meta_copy).unwrap();
+
+        let w = SegmentWriter::open(cfg(dir.path())).unwrap();
+        assert_eq!(w.current(), None);
+        assert!(!dir.path().join("current.json").exists());
+    }
+
+    #[test]
+    fn oversize_record_in_warmup_does_not_drop_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = SegmentWriter::open(cfg(dir.path())).unwrap();
+        let mut big = rec(1000, 0);
+        big.data = vec![0; MAX_DATA_LEN + 1];
+        w.append(&big).unwrap();
+        for n in 1..WARMUP as u8 {
+            w.append(&rec(1000, n)).unwrap();
+        }
+        // The segment opened on the last record: all but the oversize one are in.
+        assert_eq!(w.warmup_dropped, 1);
+        assert_eq!(w.current(), Some((1000, WARMUP as u64 - 1)));
     }
 
     #[test]

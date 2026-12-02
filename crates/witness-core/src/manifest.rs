@@ -29,7 +29,7 @@ pub struct Manifest {
 
 impl Manifest {
     pub fn parse(raw: &[u8]) -> Result<Manifest, Error> {
-        let fs = stobject::fields(raw)?;
+        let fs = stobject::canonical_fields(raw)?;
         let sequence = stobject::find(&fs, f::SEQUENCE)
             .and_then(stobject::u32_of)
             .ok_or_else(|| Error::Malformed("missing Sequence".into()))?;

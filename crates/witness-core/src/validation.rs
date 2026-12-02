@@ -49,7 +49,7 @@ fn required<'a>(
 
 impl Validation {
     pub fn parse(raw: &[u8]) -> Result<Validation, Error> {
-        let fs = stobject::fields(raw)?;
+        let fs = stobject::canonical_fields(raw)?;
         let u32_req = |id, name: &str| -> Result<u32, Error> {
             stobject::u32_of(required(&fs, id, name)?)
                 .ok_or_else(|| Error::Malformed(format!("{name} is not 4 bytes")))
@@ -150,6 +150,15 @@ mod tests {
             Validation::parse(&forged).unwrap().verify(),
             Err(VerifyError::Mismatch)
         );
+    }
+
+    #[test]
+    fn second_signature_field_is_rejected() {
+        let mut raw = hex::decode(MAINNET_A).unwrap();
+        Validation::parse(&raw).unwrap();
+        // Another Signature field appended after the real one.
+        raw.extend([0x76, 0x01, 0x00]);
+        assert!(Validation::parse(&raw).is_err());
     }
 
     #[test]

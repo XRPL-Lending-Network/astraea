@@ -104,6 +104,12 @@ fn load_negative_unl(dir: &Path) -> Res<BTreeMap<u32, BTreeSet<Key>>> {
     Ok(out)
 }
 
+/// The flag ledger (every 256) whose Negative UNL applies to `ledger`: the
+/// last one strictly before it.
+fn flag_ledger_before(ledger: u32) -> u32 {
+    ledger.saturating_sub(1) / 256 * 256
+}
+
 pub fn run(args: &QuorumArgs) -> Res<bool> {
     let publishers: Vec<Key> = if args.publishers.is_empty() {
         DEFAULT_PUBLISHERS
@@ -215,6 +221,7 @@ pub fn run(args: &QuorumArgs) -> Res<bool> {
     let mut conflicts = Vec::new();
     let mut unattributed: BTreeSet<Key> = BTreeSet::new();
     let mut policy_gaps = 0u64;
+    let mut policy_incomplete = 0u64;
     let mut signers_min = usize::MAX;
     let mut signers_sum = 0usize;
     let mut summary_policy = None;
@@ -226,9 +233,10 @@ pub fn run(args: &QuorumArgs) -> Res<bool> {
     let mut nunl_nonempty = 0u64;
     for (ledger, obs) in &per_ledger {
         // State as of the last flag ledger before this one: changes recorded
-        // in a flag ledger apply to the ledgers after it.
-        let ledger_nunl = match observed_nunl.range(..*ledger).next_back() {
-            Some((_, set)) => set,
+        // in a flag ledger apply to the ledgers after it. Only that flag
+        // ledger's observation counts: an older one may be stale.
+        let ledger_nunl = match observed_nunl.get(&flag_ledger_before(*ledger)) {
+            Some(set) => set,
             None => {
                 nunl_unknown += 1;
                 &nunl
@@ -237,7 +245,7 @@ pub fn run(args: &QuorumArgs) -> Res<bool> {
         if !ledger_nunl.is_empty() {
             nunl_nonempty += 1;
         }
-        let (policy, observed_before) = policy_at(
+        let at = policy_at(
             &lists,
             &publishers,
             first_ms[ledger],
@@ -245,9 +253,21 @@ pub fn run(args: &QuorumArgs) -> Res<bool> {
             &local,
             ledger_nunl,
         );
-        if !observed_before {
+        // A publisher without a list in effect makes the UNL smaller and the
+        // quorum lower: such a ledger is not assessed, and the check fails.
+        if !at.missing.is_empty() {
+            policy_incomplete += 1;
+            unconfirmed.push(json!({
+                "ledger": ledger,
+                "policy_incomplete": true,
+                "missing_publishers": at.missing.iter().map(hex::encode_upper).collect::<Vec<_>>(),
+            }));
+            continue;
+        }
+        if !at.observed_before {
             policy_gaps += 1;
         }
+        let policy = at.policy;
         let a = assess(&policy, obs);
         summary_policy.get_or_insert_with(|| {
             json!({
@@ -305,6 +325,7 @@ pub fn run(args: &QuorumArgs) -> Res<bool> {
         "range": [from, to],
         "policy": summary_policy,
         "policy_not_observed_before_ledger": policy_gaps,
+        "policy_incomplete_ledgers": policy_incomplete,
         "negative_unl": {
             "flag_ledgers_observed": observed_nunl.len(),
             "ledgers_without_observation": nunl_unknown,
@@ -326,4 +347,19 @@ pub fn run(args: &QuorumArgs) -> Res<bool> {
     });
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(unconfirmed.is_empty() && ledgers_without_data.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn negative_unl_comes_from_the_flag_ledger_just_before() {
+        assert_eq!(flag_ledger_before(257), 256);
+        assert_eq!(flag_ledger_before(512), 256);
+        assert_eq!(flag_ledger_before(513), 512);
+        // A flag ledger itself is still validated under the previous state.
+        assert_eq!(flag_ledger_before(256), 0);
+        assert_eq!(flag_ledger_before(0), 0);
+    }
 }

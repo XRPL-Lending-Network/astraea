@@ -24,6 +24,9 @@ pub struct Journal {
     file: File,
     pending: Vec<u8>,
     bytes: u64,
+    /// A failed write could not be rolled back: the file may end in a partial
+    /// record, so nothing more may be written after it.
+    poisoned: bool,
 }
 
 /// What was found in the journal when it was opened.
@@ -57,6 +60,7 @@ impl Journal {
                     file,
                     pending: Vec::new(),
                     bytes,
+                    poisoned: false,
                 },
                 recovered,
             ));
@@ -76,6 +80,10 @@ impl Journal {
                     at += used;
                 }
                 Ok(None) => break,
+                // A tail of zeros is what a power loss leaves when the file
+                // size reached the disk but the data did not: a torn tail,
+                // not damage. Any other garbage stays an error.
+                Err(_) if raw[at..].iter().all(|b| *b == 0) => break,
                 Err(e) => {
                     return Err(Error::Format(format!(
                         "{}: record at offset {at}: {e}",
@@ -96,12 +104,14 @@ impl Journal {
                 file,
                 pending: Vec::new(),
                 bytes: at as u64,
+                poisoned: false,
             },
             recovered,
         ))
     }
 
     pub fn append(&mut self, rec: &Record) -> Result<()> {
+        self.check_poisoned()?;
         if rec.data.len() > MAX_DATA_LEN {
             return Err(Error::Format(format!(
                 "original of {} bytes exceeds the limit of {MAX_DATA_LEN}",
@@ -114,13 +124,46 @@ impl Journal {
 
     /// Flushes buffered records to disk and waits for the device to confirm.
     pub fn sync(&mut self) -> Result<()> {
+        self.check_poisoned()?;
         if self.pending.is_empty() {
             return Ok(());
         }
-        self.file.write_all(&self.pending)?;
-        self.file.sync_data()?;
+        let written = self
+            .file
+            .write_all(&self.pending)
+            .and_then(|()| self.file.sync_data());
+        if let Err(e) = written {
+            // Part of the buffer may be in the file. `pending` is kept for a
+            // retry, so the file must first go back to the last good length:
+            // otherwise the retry would append whole records after a partial one.
+            self.rollback();
+            return Err(e.into());
+        }
         self.bytes += self.pending.len() as u64;
         self.pending.clear();
+        Ok(())
+    }
+
+    /// Cuts the file back to the last flushed length after a failed write. If
+    /// that fails too, the journal is poisoned: better to stop writing than to
+    /// lose the record framing in the middle of the file.
+    fn rollback(&mut self) {
+        let restored = self
+            .file
+            .set_len(self.bytes)
+            .and_then(|()| self.file.seek(SeekFrom::Start(self.bytes)));
+        if restored.is_err() {
+            self.poisoned = true;
+        }
+    }
+
+    fn check_poisoned(&self) -> Result<()> {
+        if self.poisoned {
+            return Err(Error::Format(format!(
+                "{}: a failed write could not be rolled back, the journal is closed for writing",
+                self.path.display()
+            )));
+        }
         Ok(())
     }
 
@@ -207,6 +250,67 @@ mod tests {
         j.sync().unwrap();
         let (_, got) = Journal::open(&path).unwrap();
         assert_eq!(got.records, vec![rec(1), rec(3)]);
+    }
+
+    #[test]
+    fn zero_filled_tail_is_cut_like_a_torn_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("current.xwvj");
+        {
+            let (mut j, _) = Journal::open(&path).unwrap();
+            j.append(&rec(1)).unwrap();
+            j.sync().unwrap();
+        }
+        let good = std::fs::read(&path).unwrap();
+        let mut zeros = good.clone();
+        zeros.extend_from_slice(&[0u8; 100]);
+        std::fs::write(&path, &zeros).unwrap();
+        let (mut j, got) = Journal::open(&path).unwrap();
+        assert_eq!(got.records, vec![rec(1)]);
+        assert_eq!(got.torn_bytes, 100);
+        j.append(&rec(2)).unwrap();
+        j.sync().unwrap();
+        drop(j);
+        let (_, got) = Journal::open(&path).unwrap();
+        assert_eq!(got.records, vec![rec(1), rec(2)]);
+
+        // Zeros followed by something else are damage, not a torn tail.
+        let mut garbage = good;
+        garbage.extend_from_slice(&[0u8; 100]);
+        garbage.push(0xFF);
+        std::fs::write(&path, &garbage).unwrap();
+        assert!(Journal::open(&path).is_err());
+    }
+
+    #[test]
+    fn partial_write_is_rolled_back_before_a_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("current.xwvj");
+        let (mut j, _) = Journal::open(&path).unwrap();
+        j.append(&rec(1)).unwrap();
+        j.sync().unwrap();
+        j.append(&rec(2)).unwrap();
+        // A write that failed midway: half of the buffer reached the file.
+        let half = j.pending[..j.pending.len() / 2].to_vec();
+        j.file.write_all(&half).unwrap();
+        j.rollback();
+        assert!(!j.poisoned);
+        j.sync().unwrap();
+        drop(j);
+        let (_, got) = Journal::open(&path).unwrap();
+        assert_eq!(got.records, vec![rec(1), rec(2)]);
+        assert_eq!(got.torn_bytes, 0);
+    }
+
+    #[test]
+    fn poisoned_journal_refuses_to_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("current.xwvj");
+        let (mut j, _) = Journal::open(&path).unwrap();
+        j.append(&rec(1)).unwrap();
+        j.poisoned = true;
+        assert!(j.append(&rec(2)).is_err());
+        assert!(j.sync().is_err());
     }
 
     #[test]

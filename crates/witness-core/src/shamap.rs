@@ -201,6 +201,10 @@ pub fn prove(items: &[(Hash, Hash)], key: &Hash) -> Option<Path> {
 
 /// The path checks out: leaf `leaf` with key `key` is in the tree with root `root`.
 pub fn verify(path: &Path, key: &Hash, leaf: &Hash, root: &Hash) -> bool {
+    // A 256-bit key has 64 nibbles; a longer path would index past the key.
+    if path.levels.len() > 64 {
+        return false;
+    }
     let mut below = *leaf;
     for (depth, level) in path.levels.iter().enumerate().rev() {
         if level[nibble(key, depth)] != below {
@@ -269,5 +273,19 @@ mod tests {
         assert_eq!(p.levels.len(), 1);
         assert!(verify(&p, &items[0].0, &items[0].1, &r));
         assert_eq!(root(&[]), ZERO);
+    }
+
+    #[test]
+    fn overlong_path_is_rejected_without_panic() {
+        let items = [(key(1, 2), [9; 32])];
+        let r = root(&items);
+        let p = Path {
+            levels: vec![[ZERO; 16]; 65],
+        };
+        assert!(!verify(&p, &items[0].0, &items[0].1, &r));
+        let p = Path {
+            levels: vec![[ZERO; 16]; 64],
+        };
+        assert!(!verify(&p, &items[0].0, &items[0].1, &r));
     }
 }

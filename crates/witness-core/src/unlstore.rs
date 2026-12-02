@@ -97,9 +97,27 @@ pub fn load_lists(
     Ok(out)
 }
 
-/// The policy as of `at_ms`: for each publisher, the list with the highest
-/// sequence among those seen by that time. If none had been seen by then,
-/// the earliest one seen, flagged as such.
+/// Seconds between the Unix epoch and the XRPL epoch (2000-01-01).
+const RIPPLE_EPOCH_S: u64 = 946_684_800;
+
+/// The policy chosen by `policy_at` and how sure we are of it.
+#[derive(Debug, Clone)]
+pub struct PolicyAt {
+    pub policy: Policy,
+    /// Every chosen list had been seen by the requested time.
+    pub observed_before: bool,
+    /// Publishers with no list in effect at that time. If this is not empty
+    /// the policy is incomplete: the UNL would be smaller and the quorum lower,
+    /// so nothing may be confirmed under it (the same rule as `PolicySet::missing`).
+    pub missing: Vec<Key>,
+}
+
+/// The policy as of `at_ms` (Unix time): for each publisher, the list with the
+/// highest sequence among those seen by that time and in effect at it (a
+/// pending list is not yet in force, an expired one no longer is). If no such
+/// list had been seen by then, the earliest one seen later that was in effect
+/// at that time, flagged as such. A publisher with no list in effect at that
+/// time is reported in `missing`.
 pub fn policy_at(
     lists: &[Seen],
     publishers: &[Key],
@@ -107,21 +125,28 @@ pub fn policy_at(
     threshold: usize,
     local: &BTreeSet<Key>,
     nunl: &BTreeSet<Key>,
-) -> (Policy, bool) {
+) -> PolicyAt {
+    let at_s = u32::try_from((at_ms / 1000).saturating_sub(RIPPLE_EPOCH_S)).unwrap_or(u32::MAX);
     let mut chosen = Vec::new();
+    let mut missing = Vec::new();
     let mut observed_before = true;
     for p in publishers {
-        let mine: Vec<&Seen> = lists.iter().filter(|s| &s.list.publisher == p).collect();
-        let pick = mine
+        let live: Vec<&Seen> = lists
+            .iter()
+            .filter(|s| &s.list.publisher == p && s.list.valid_between(at_s, at_s))
+            .collect();
+        let pick = live
             .iter()
             .filter(|s| s.first_seen_ms <= at_ms)
             .max_by_key(|s| s.list.sequence)
             .or_else(|| {
                 observed_before = false;
-                mine.iter().min_by_key(|s| s.first_seen_ms)
+                live.iter()
+                    .min_by_key(|s| (s.first_seen_ms, std::cmp::Reverse(s.list.sequence)))
             });
-        if let Some(s) = pick {
-            chosen.push(s.list.clone());
+        match pick {
+            Some(s) => chosen.push(s.list.clone()),
+            None => missing.push(p.clone()),
         }
     }
     let threshold = if threshold == 0 {
@@ -129,13 +154,92 @@ pub fn policy_at(
     } else {
         threshold
     };
-    (
-        Policy {
+    PolicyAt {
+        policy: Policy {
             lists: chosen,
             threshold,
             local: local.clone(),
             negative_unl: nunl.clone(),
         },
         observed_before,
-    )
+        missing,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen(
+        publisher: u8,
+        seq: u64,
+        effective: Option<u32>,
+        expiration: Option<u32>,
+        first_seen_s: u64,
+    ) -> Seen {
+        Seen {
+            list: PublishedList {
+                publisher: vec![publisher],
+                sequence: seq,
+                validators: [vec![seq as u8]].into_iter().collect(),
+                effective,
+                expiration,
+                manifest_sequence: 1,
+            },
+            site: String::new(),
+            body: Vec::new(),
+            first_seen_ms: (RIPPLE_EPOCH_S + first_seen_s) * 1000,
+        }
+    }
+
+    fn at(lists: &[Seen], publishers: &[Key], s: u64) -> PolicyAt {
+        policy_at(
+            lists,
+            publishers,
+            (RIPPLE_EPOCH_S + s) * 1000,
+            0,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )
+    }
+
+    fn sequences(p: &PolicyAt) -> Vec<u64> {
+        p.policy.lists.iter().map(|l| l.sequence).collect()
+    }
+
+    #[test]
+    fn pending_and_expired_lists_are_not_used() {
+        let lists = [
+            seen(1, 10, None, Some(100), 10),
+            seen(1, 11, None, Some(300), 50),
+            // Published early, takes effect at 200.
+            seen(1, 12, Some(200), Some(400), 60),
+        ];
+        let pubs = [vec![1u8]];
+        // 12 is seen but pending; 11 is the list in force.
+        let p = at(&lists, &pubs, 150);
+        assert_eq!(sequences(&p), vec![11]);
+        assert!(p.observed_before && p.missing.is_empty());
+        let p = at(&lists, &pubs, 250);
+        assert_eq!(sequences(&p), vec![12]);
+        // Before 11 was seen, only 10 is known and in effect.
+        assert_eq!(sequences(&at(&lists, &pubs, 20)), vec![10]);
+        // Nothing seen yet: the earliest list in effect at that time, flagged.
+        let p = at(&lists, &pubs, 5);
+        assert_eq!(sequences(&p), vec![10]);
+        assert!(!p.observed_before && p.missing.is_empty());
+        // Everything has expired: no policy for this publisher.
+        let p = at(&lists, &pubs, 500);
+        assert!(p.policy.lists.is_empty());
+        assert_eq!(p.missing, vec![vec![1u8]]);
+    }
+
+    #[test]
+    fn publisher_without_a_list_is_reported_missing() {
+        let lists = [seen(1, 10, None, None, 10)];
+        let pubs = [vec![1u8], vec![2u8]];
+        let p = at(&lists, &pubs, 50);
+        assert_eq!(sequences(&p), vec![10]);
+        assert_eq!(p.missing, vec![vec![2u8]]);
+    }
 }
