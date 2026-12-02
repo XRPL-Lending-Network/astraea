@@ -134,12 +134,43 @@ impl Definitions {
     }
 }
 
+/// An account address. The same few accounts fill a ledger's transactions
+/// and metadata, and Base58Check costs two SHA-256 and a long division, so
+/// each thread remembers the addresses it wrote last.
 pub fn account(a: &[u8]) -> String {
-    encode_base58(0, a)
+    const REMEMBERED: usize = 4096;
+    thread_local! {
+        static RECENT: std::cell::RefCell<std::collections::HashMap<[u8; 20], Box<str>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let Ok(key) = <[u8; 20]>::try_from(a) else {
+        return encode_base58(0, a);
+    };
+    RECENT.with(|r| {
+        let mut r = r.borrow_mut();
+        if let Some(s) = r.get(&key) {
+            return String::from(&**s);
+        }
+        let s = encode_base58(0, a);
+        if r.len() >= REMEMBERED {
+            r.clear();
+        }
+        r.insert(key, s.as_str().into());
+        s
+    })
 }
 
-fn hex_upper(b: &[u8]) -> String {
-    hex::encode_upper(b)
+/// Upper-case hex through a table: `hex::encode_upper` collects the string
+/// one char at a time, and hashes and blobs are most of an answer.
+pub(crate) fn hex_upper(b: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = Vec::with_capacity(b.len() * 2);
+    for &x in b {
+        out.push(DIGITS[usize::from(x >> 4)]);
+        out.push(DIGITS[usize::from(x & 0x0F)]);
+    }
+    // Only ASCII digits were pushed.
+    String::from_utf8(out).unwrap_or_default()
 }
 
 fn be_u64(b: &[u8]) -> u64 {
@@ -606,6 +637,20 @@ mod tests {
             issue(&v),
             json!({"mpt_issuance_id": "000210D6934C43A14646B54DF3F161456697284B593CBBA4"})
         );
+    }
+
+    #[test]
+    fn remembered_accounts_and_table_hex_match_the_plain_ones() {
+        for i in 0..5000u32 {
+            let mut a = [0u8; 20];
+            a[..4].copy_from_slice(&i.to_be_bytes());
+            assert_eq!(account(&a), encode_base58(0, &a));
+            assert_eq!(account(&a), encode_base58(0, &a));
+        }
+        assert_eq!(account(&[1, 2, 3]), encode_base58(0, &[1, 2, 3]));
+        let bytes: Vec<u8> = (0..=255).collect();
+        assert_eq!(hex_upper(&bytes), hex::encode_upper(&bytes));
+        assert_eq!(hex_upper(&[]), "");
     }
 
     #[test]

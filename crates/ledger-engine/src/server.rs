@@ -377,6 +377,12 @@ fn status_of(result: &Result<Reply, RpcError>) -> String {
     }
 }
 
+/// Compact JSON text. `Value::to_string` goes through `fmt::Display` and
+/// writes in small pieces; this writes straight into one buffer.
+fn to_text(v: &Value) -> String {
+    serde_json::to_string(v).unwrap_or_default()
+}
+
 fn warnings() -> Value {
     json!([{ "id": 2001, "message": "This is an Astraea server. It serves only validated data." }])
 }
@@ -630,9 +636,12 @@ async fn http_answer(s: Shared, peer: SocketAddr, headers: HeaderMap, body: Stri
         Ok(p) if immutable(&method, p, &result) => IMMUTABLE,
         _ => "no-store",
     };
-    let body = match &result {
+    // Our own answer is moved into the body, not copied: it can be a whole
+    // ledger. What is left in `result` still says how the request ended.
+    let mut result = result;
+    let body = match &mut result {
         Ok(Reply::Own(m)) => {
-            let mut m = m.clone();
+            let mut m = std::mem::take(m);
             m.insert("status".into(), json!("success"));
             json!({ "result": m, "warnings": warnings() })
         }
@@ -644,8 +653,8 @@ async fn http_answer(s: Shared, peer: SocketAddr, headers: HeaderMap, body: Stri
             "warnings": warnings(),
         }),
         Err(e) => json!({ "result": error_fields(e, &request), "warnings": warnings() }),
-    }
-    .to_string();
+    };
+    let body = to_text(&body);
     record(&s, transport, &method, &result, started, body.len());
     s.guard.sent(client, body.len());
     (
@@ -871,12 +880,19 @@ async fn ws_answer(s: &Shared, id: u64, text: &str, client: std::net::IpAddr) ->
     } else {
         call(s, client, method.clone(), params).await
     };
-    let mut m = match &result {
+    let mut result = result;
+    let mut m = match &mut result {
         Ok(r) => {
             let mut m = Map::new();
             let forwarded = matches!(r, Reply::Forwarded(_));
             let (Reply::Own(r) | Reply::Forwarded(r)) = r;
-            let mut r = r.clone();
+            // Our own answer is moved, not copied; a forwarded one is still
+            // read below to tell how the request ended.
+            let mut r = if forwarded {
+                r.clone()
+            } else {
+                std::mem::take(r)
+            };
             if forwarded && r.get("status") == Some(&json!("error")) {
                 // A node error stays an error over WebSocket too, as in xrpld: error
                 // fields at the top, otherwise the client would take it for success.
@@ -907,7 +923,7 @@ async fn ws_answer(s: &Shared, id: u64, text: &str, client: std::net::IpAddr) ->
     }
     m.insert("type".into(), json!("response"));
     m.insert("warnings".into(), warnings());
-    let body = Value::Object(m).to_string();
+    let body = to_text(&Value::Object(m));
     record(s, transport, &method, &result, started, body.len());
     s.guard.sent(client, body.len());
     body

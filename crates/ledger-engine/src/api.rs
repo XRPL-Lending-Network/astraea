@@ -763,7 +763,7 @@ impl Engine {
                 .iter()
                 .map(|(t, m)| {
                     (
-                        hex::encode_upper(witness_core::shamap::tx_id(t)),
+                        xrpl_json::hex_upper(&witness_core::shamap::tx_id(t)),
                         &t[..],
                         &m[..],
                     )
@@ -781,15 +781,15 @@ impl Engine {
                 let mut entry = Map::new();
                 if api < 2 {
                     if binary {
-                        entry.insert("meta".into(), json!(hex::encode_upper(meta)));
-                        entry.insert("tx_blob".into(), json!(hex::encode_upper(tx)));
+                        entry.insert("meta".into(), json!(xrpl_json::hex_upper(meta)));
+                        entry.insert("tx_blob".into(), json!(xrpl_json::hex_upper(tx)));
                     } else {
                         entry = e.tx;
                         entry.insert("metaData".into(), Value::Object(e.meta));
                     }
                 } else if binary {
-                    entry.insert("meta_blob".into(), json!(hex::encode_upper(meta)));
-                    entry.insert("tx_blob".into(), json!(hex::encode_upper(tx)));
+                    entry.insert("meta_blob".into(), json!(xrpl_json::hex_upper(meta)));
+                    entry.insert("tx_blob".into(), json!(xrpl_json::hex_upper(tx)));
                     entry.insert("hash".into(), json!(hash));
                 } else {
                     let mut t = e.tx;
@@ -910,8 +910,8 @@ impl Engine {
         let mut m = Map::new();
         if api < 2 {
             if binary {
-                m.insert("meta".into(), json!(hex::encode_upper(meta)));
-                m.insert("tx".into(), json!(hex::encode_upper(tx)));
+                m.insert("meta".into(), json!(xrpl_json::hex_upper(meta)));
+                m.insert("tx".into(), json!(xrpl_json::hex_upper(tx)));
                 m.insert("hash".into(), hash);
             } else {
                 m = e.tx;
@@ -923,8 +923,8 @@ impl Engine {
             m.insert("inLedger".into(), json!(seq));
         } else {
             if binary {
-                m.insert("meta_blob".into(), json!(hex::encode_upper(meta)));
-                m.insert("tx_blob".into(), json!(hex::encode_upper(tx)));
+                m.insert("meta_blob".into(), json!(xrpl_json::hex_upper(meta)));
+                m.insert("tx_blob".into(), json!(xrpl_json::hex_upper(tx)));
                 m.insert("hash".into(), hash);
             } else {
                 let mut t = e.tx;
@@ -1181,9 +1181,9 @@ impl Engine {
             if binary {
                 obj.insert(
                     if api > 1 { "meta_blob" } else { "meta" }.into(),
-                    json!(hex::encode_upper(meta)),
+                    json!(xrpl_json::hex_upper(meta)),
                 );
-                obj.insert("tx_blob".into(), json!(hex::encode_upper(tx)));
+                obj.insert("tx_blob".into(), json!(xrpl_json::hex_upper(tx)));
                 obj.insert("validated".into(), json!(true));
                 obj.insert("ledger_index".into(), json!(t.at.ledger));
                 out.push(Value::Object(obj));
