@@ -83,6 +83,26 @@ pub fn forwarded(method: &str, params: &Map<String, Value>) -> bool {
     matches!(method, "account_info" | "ledger") && params.get("queue") == Some(&Value::Bool(true))
 }
 
+/// Whether `method` is one that can go to a node at all, whatever its params.
+pub fn node_method(method: &str) -> bool {
+    FORWARDED.contains(&method) || CURRENT_ON_NODE.contains(&method) || submission(method)
+}
+
+/// Params of `ledger` that make a node dump the whole state. A node refuses
+/// them from strangers, but it may take us for an admin.
+const LEDGER_DUMP: [&str; 2] = ["full", "accounts"];
+
+/// The params a node gets: the client's, without those of `LEDGER_DUMP`.
+fn node_params(method: &str, params: &Map<String, Value>) -> Map<String, Value> {
+    let mut p = params.clone();
+    if method == "ledger" {
+        for k in LEDGER_DUMP {
+            p.remove(k);
+        }
+    }
+    p
+}
+
 /// Methods that send a transaction to a node or try one out.
 pub fn submission(method: &str) -> bool {
     matches!(method, "submit" | "simulate")
@@ -93,6 +113,7 @@ fn invalid(message: &str) -> RpcError {
         error: "invalidParams",
         code: 31,
         message: message.into(),
+        searched_all: None,
     }
 }
 
@@ -164,8 +185,13 @@ pub fn hide_node(method: &str, result: &mut Map<String, Value>) {
 const CACHE_FOR: Duration = Duration::from_millis(250);
 /// Maximum number of cached responses; the key is the method and params.
 const CACHE_MAX: usize = 64;
-/// How long to answer `failedToForward` immediately after all nodes failed:
-/// a hung node must not hold request slots and slow down server_info.
+/// A request whose key is longer than this is not cached: it is not the fee
+/// polling the cache is for, and the cache would hold its text.
+const CACHE_KEY_MAX: usize = 1024;
+/// How long to answer `failedToForward` immediately after no node could be
+/// connected to: nodes that are down must not hold request slots. A request
+/// that reached a node and got no usable answer doesn't count: that may be
+/// the request's own doing, and must not stop forwarding for everyone.
 const DOWN_FOR: Duration = Duration::from_secs(5);
 
 /// How long one forwarded request may take over all nodes. Clients commonly give
@@ -222,7 +248,7 @@ pub struct Forwarder {
     failed_at: Mutex<Vec<Option<Instant>>>,
     next: AtomicUsize,
     cache: Mutex<Cache>,
-    /// When all nodes last failed to respond.
+    /// When all nodes last refused or timed out on connecting.
     down: Mutex<Option<Instant>>,
     /// The node's last server_info and when it came, for `node_server_info`.
     info: Mutex<Option<(Instant, Map<String, Value>)>>,
@@ -284,8 +310,12 @@ impl Forwarder {
         method: &str,
         params: &Map<String, Value>,
     ) -> Result<Map<String, Value>, RpcError> {
-        let key = format!("{method} {}", Value::Object(params.clone()));
-        if let Some((at, hit)) = self.lock().get(&key)
+        let params = node_params(method, params);
+        let body = json!({ "method": method, "params": [params] }).to_string();
+        let key = format!("{method} {}", Value::Object(params));
+        let cached = key.len() <= CACHE_KEY_MAX;
+        if cached
+            && let Some((at, hit)) = self.lock().get(&key)
             && at.elapsed() < CACHE_FOR
         {
             return Ok(hit.clone());
@@ -294,6 +324,7 @@ impl Forwarder {
             error: "failedToForward",
             code: 90,
             message: "Failed to forward request to p2p node".into(),
+            searched_all: None,
         };
         if self
             .down
@@ -303,23 +334,28 @@ impl Forwarder {
         {
             return Err(failed());
         }
-        let body = json!({ "method": method, "params": [params] }).to_string();
         let deadline = Instant::now() + TOTAL_LIMIT;
         let mut last = String::from("no nodes to forward to");
+        // Whether no node could even be connected to.
+        let mut unreachable = true;
         for i in self.order() {
             let url = &self.sources[i];
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                // Out of time before this node was tried: nothing known about it.
+                unreachable = false;
                 break;
             }
             match self.ask(url, &body, self.timeout.min(left)) {
                 Ok(r) => {
-                    let mut c = self.lock();
-                    if c.len() >= CACHE_MAX {
+                    if cached {
+                        let mut c = self.lock();
+                        // Expired entries go on every insert, so the cache
+                        // doesn't keep old answers until it is full.
                         c.retain(|_, (at, _)| at.elapsed() < CACHE_FOR);
-                    }
-                    if c.len() < CACHE_MAX {
-                        c.insert(key, (Instant::now(), r.clone()));
+                        if c.len() < CACHE_MAX {
+                            c.insert(key, (Instant::now(), r.clone()));
+                        }
                     }
                     *self.down.lock().unwrap_or_else(|p| p.into_inner()) = None;
                     self.mark(i, None);
@@ -327,12 +363,15 @@ impl Forwarder {
                 }
                 Err(e) => {
                     self.mark(i, Some(Instant::now()));
+                    unreachable &= e.nothing_sent;
                     last = format!("{url}: {}", e.text);
                 }
             }
         }
         tracing::warn!("forwarding {method} failed: {last}");
-        *self.down.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        if unreachable {
+            *self.down.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        }
         Err(failed())
     }
 
@@ -370,6 +409,7 @@ impl Forwarder {
                             message: "No answer from the node; the transaction may have been \
                                       sent. Look it up by hash before sending it again."
                                 .into(),
+                            searched_all: None,
                         });
                     }
                     last = format!("{url}: {}", e.text);
@@ -381,6 +421,7 @@ impl Forwarder {
             error: "failedToForward",
             code: 90,
             message: "Failed to forward request to p2p node".into(),
+            searched_all: None,
         })
     }
 
@@ -686,6 +727,79 @@ mod tests {
         f.send_transaction(&p).unwrap();
         f.send_transaction(&p).unwrap();
         assert_eq!(seen.load(Ordering::Relaxed), 2);
+    }
+
+    /// A node that answers at once with `body` and counts the requests it got.
+    fn fixed_node(body: &'static str) -> (String, Arc<AtomicUsize>) {
+        use std::io::Write;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let seen = Arc::new(AtomicUsize::new(0));
+        let count = seen.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                read_request(&mut s);
+                count.fetch_add(1, Ordering::Relaxed);
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        (url, seen)
+    }
+
+    #[test]
+    fn a_bad_answer_to_one_request_does_not_stop_forwarding() {
+        // The node is up but its answer is no use: the next request still
+        // goes to it rather than being refused for `DOWN_FOR`.
+        let (url, seen) = fixed_node("not json");
+        let f = Forwarder::new(vec![url], Duration::from_secs(2));
+        assert!(f.forward("fee", &Map::new()).is_err());
+        assert!(f.forward("server_state", &Map::new()).is_err());
+        assert_eq!(seen.load(Ordering::Relaxed), 2);
+        assert!(f.down.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn the_cache_drops_expired_entries_and_skips_long_keys() {
+        let (url, seen) = fixed_node(r#"{"result":{"ok":true}}"#);
+        let f = Forwarder::new(vec![url], Duration::from_secs(2));
+        f.forward("fee", &Map::new()).unwrap();
+        f.forward("fee", &Map::new()).unwrap();
+        assert_eq!(seen.load(Ordering::Relaxed), 1);
+        std::thread::sleep(CACHE_FOR + Duration::from_millis(50));
+        f.forward("server_state", &Map::new()).unwrap();
+        // The expired `fee` answer went when the new one came in.
+        assert_eq!(f.lock().len(), 1);
+        let long = json!({"ledger_index": "current", "x": "y".repeat(CACHE_KEY_MAX)});
+        let long = long.as_object().unwrap();
+        f.forward("ledger", long).unwrap();
+        f.forward("ledger", long).unwrap();
+        assert_eq!(seen.load(Ordering::Relaxed), 4);
+        assert_eq!(f.lock().len(), 1);
+    }
+
+    #[test]
+    fn a_node_is_not_asked_to_dump_the_state() {
+        let p = json!({"ledger_index": "current", "full": true, "accounts": true, "expand": true});
+        let kept = node_params("ledger", p.as_object().unwrap());
+        assert_eq!(
+            Value::Object(kept),
+            json!({"ledger_index": "current", "expand": true})
+        );
+        // Other methods keep their params.
+        let p = json!({"accounts": ["r"]});
+        let kept = node_params("noripple_check", p.as_object().unwrap());
+        assert_eq!(Value::Object(kept), p);
+        for m in ["fee", "ledger", "submit", "simulate"] {
+            assert!(node_method(m), "{m}");
+        }
+        for m in ["stop", "account_tx", "server_info", ""] {
+            assert!(!node_method(m), "{m}");
+        }
     }
 
     /// A node that answers at once and counts the requests it got.

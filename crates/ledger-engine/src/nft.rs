@@ -332,10 +332,11 @@ impl Engine {
         if min > max {
             return Err(rpc_err("lgrIdxsInvalid", 57, "Ledger indexes invalid."));
         }
-        // Like Clio, `"validated"` counts as no ledger given.
+        // Like Clio, `"validated"` counts as no ledger given; anything else,
+        // a malformed value too, goes to `resolve` and gets its error.
         let index_given = p
             .get("ledger_index")
-            .is_some_and(|v| crate::api::as_u32(v).is_some());
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some("validated"));
         if p.contains_key("ledger_hash") || index_given {
             if lo.is_some() || hi.is_some() {
                 return Err(invalid_params("containsLedgerSpecifierAndRange"));

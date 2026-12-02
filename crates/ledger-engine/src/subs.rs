@@ -40,6 +40,10 @@ pub const QUEUE: usize = 1500;
 const POLL: Duration = Duration::from_millis(250);
 /// Lag beyond which missed ledgers are not caught up.
 const MAX_BEHIND: u32 = 256;
+/// When several ledgers are published in a row, how long to wait after each
+/// for sessions to read what they got: a burst must not overflow the queue of
+/// a session that reads at a normal pace.
+const CATCH_UP_WAIT: Duration = Duration::from_secs(1);
 /// Maximum accounts in one subscribe: parsing and copying the set on every
 /// ledger must not depend on the size of someone else's request.
 pub const MAX_ACCOUNTS: usize = 10_000;
@@ -202,6 +206,29 @@ impl Hub {
     /// Accounts a session is subscribed to now.
     pub fn accounts_of(&self, id: u64) -> usize {
         self.lock().get(&id).map_or(0, |s| s.accounts.len())
+    }
+
+    /// Whether a session is subscribed to anything at all.
+    pub fn subscribed(&self, id: u64) -> bool {
+        self.lock().get(&id).is_some_and(|s| {
+            s.ledger
+                || s.transactions
+                || s.book_changes
+                || s.validations
+                || s.manifests
+                || !s.accounts.is_empty()
+        })
+    }
+
+    /// Waits, at most `limit`, until every session queue is under half full.
+    /// Blocks the thread: for the publishing task only.
+    fn wait_for_room(&self, limit: Duration) {
+        let until = std::time::Instant::now() + limit;
+        while std::time::Instant::now() < until
+            && self.lock().values().any(|s| s.out.capacity() < QUEUE / 2)
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// `top` is the ledger the subscribe response will report.
@@ -636,6 +663,12 @@ pub async fn run(engine: Arc<Engine>, hub: Arc<Hub>) {
                 if let Err(err) = publish(&e, &h, seq) {
                     warn!("subscriptions: ledger {seq} not published: {}", err.message);
                 }
+                // Catching up: let sessions drain before the next ledger. A
+                // session that doesn't read at all only delays this by
+                // `CATCH_UP_WAIT` a ledger until its queue fills and it is dropped.
+                if seq < max {
+                    h.wait_for_room(CATCH_UP_WAIT);
+                }
             }
         })
         .await;
@@ -714,6 +747,36 @@ mod tests {
         assert!(r.ledger && r.transactions && r.book_changes);
         assert_eq!(r.accounts, vec![[0u8; 20]]);
         assert_eq!(parse(&Map::new()).unwrap(), Request::default());
+    }
+
+    #[test]
+    fn catching_up_waits_for_queues_to_drain() {
+        let hub = Hub::default();
+        let (a, mut rx) = hub.join();
+        assert!(!hub.subscribed(a));
+        let r = Request {
+            manifests: true,
+            ..Request::default()
+        };
+        hub.subscribe(a, &r, 2, 0);
+        assert!(hub.subscribed(a));
+        // Room in every queue: no waiting.
+        let t = std::time::Instant::now();
+        hub.wait_for_room(Duration::from_secs(5));
+        assert!(t.elapsed() < Duration::from_secs(1));
+        // Over half full: waits, but no longer than told.
+        let fill: Vec<(u64, String)> = (0..QUEUE / 2 + 1).map(|_| (a, "y".into())).collect();
+        hub.deliver(&fill);
+        let t = std::time::Instant::now();
+        hub.wait_for_room(Duration::from_millis(100));
+        assert!(t.elapsed() >= Duration::from_millis(100));
+        // Read down to half: room again.
+        rx.try_recv().unwrap();
+        let t = std::time::Instant::now();
+        hub.wait_for_room(Duration::from_secs(5));
+        assert!(t.elapsed() < Duration::from_secs(1));
+        hub.leave(a);
+        assert!(!hub.subscribed(a));
     }
 
     #[test]

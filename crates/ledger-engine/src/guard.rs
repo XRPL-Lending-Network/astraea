@@ -6,6 +6,8 @@
 //! at the connection cap, the client gets `slowDown` until the next sweep: over
 //! HTTP as status 503 with the error in the body, as Clio does, over
 //! WebSocket as an error response. Whitelisted addresses are not counted.
+//! An IPv6 client is its /64 network: that much is commonly given to one
+//! subscriber, who would otherwise have a fresh budget with every address in it.
 //!
 //! Behind a proxy every request comes from the proxy's address. Only for a
 //! peer listed as a trusted proxy is the client taken from the request: from
@@ -113,6 +115,14 @@ fn canonical(ip: IpAddr) -> IpAddr {
     }
 }
 
+/// What a client is counted under: an IPv4 address, or the /64 of an IPv6 one.
+fn bucket(ip: IpAddr) -> IpAddr {
+    match canonical(ip) {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & (u128::MAX << 64)).into()),
+        v4 => v4,
+    }
+}
+
 /// How much a request counts against the budget: reads that walk many objects
 /// or build proofs count more.
 pub fn weight(method: &str, params: &Map<String, Value>) -> u64 {
@@ -138,6 +148,7 @@ struct Usage {
 #[derive(Debug, Default)]
 pub struct Guard {
     config: GuardConfig,
+    /// Usage by `bucket` of the client's address.
     usage: Mutex<HashMap<IpAddr, Usage>>,
 }
 
@@ -145,6 +156,7 @@ pub struct Guard {
 #[derive(Debug)]
 pub struct Connection<'a> {
     guard: &'a Guard,
+    /// The `bucket` the connection is counted under, if it is counted.
     ip: Option<IpAddr>,
 }
 
@@ -198,6 +210,7 @@ impl Guard {
                 ip: None,
             });
         }
+        let ip = bucket(ip);
         let mut all = self.lock();
         let u = all.entry(ip).or_default();
         if !self.within(u)
@@ -221,7 +234,7 @@ impl Guard {
             return true;
         }
         let mut all = self.lock();
-        let u = all.entry(ip).or_default();
+        let u = all.entry(bucket(ip)).or_default();
         if !self.within(u) {
             return false;
         }
@@ -238,14 +251,14 @@ impl Guard {
         };
         let extra = spent.as_millis() as u64 / per;
         if extra > 0 && self.counted(ip) {
-            self.lock().entry(ip).or_default().requests += extra;
+            self.lock().entry(bucket(ip)).or_default().requests += extra;
         }
     }
 
     /// Counts the bytes of a response sent to `ip`.
     pub fn sent(&self, ip: IpAddr, bytes: usize) {
         if self.counted(ip) {
-            self.lock().entry(ip).or_default().bytes += bytes as u64;
+            self.lock().entry(bucket(ip)).or_default().bytes += bytes as u64;
         }
     }
 
@@ -376,6 +389,35 @@ mod tests {
         });
         bytes.sent(a, 101);
         assert!(!bytes.request(a, 1));
+    }
+
+    #[test]
+    fn an_ipv6_client_is_its_64() {
+        let g = guard(GuardConfig {
+            max_requests: Some(2),
+            max_connections: Some(1),
+            whitelist: vec!["2001:db8:0:9::1".parse().unwrap()],
+            ..GuardConfig::default()
+        });
+        // Two addresses of one /64 share a budget and a connection cap.
+        assert!(g.request(ip("2001:db8:0:1::1"), 1));
+        assert!(g.request(ip("2001:db8:0:1:ffff::2"), 1));
+        assert!(!g.request(ip("2001:db8:0:1::3"), 1));
+        let c = g.connect(ip("2001:db8:0:2::1")).unwrap();
+        assert!(g.connect(ip("2001:db8:0:2::2")).is_none());
+        drop(c);
+        assert!(g.connect(ip("2001:db8:0:2::2")).is_some());
+        // Another /64 has its own, and so does every IPv4 address.
+        assert!(g.request(ip("2001:db8:0:3::1"), 1));
+        assert!(g.request(ip("192.0.2.1"), 2));
+        assert!(g.request(ip("192.0.2.2"), 2));
+        assert_eq!(bucket(ip("::ffff:192.0.2.1")), ip("192.0.2.1"));
+        // The whitelist still names single addresses.
+        for _ in 0..5 {
+            assert!(g.request(ip("2001:db8:0:9::1"), 1));
+        }
+        assert!(g.request(ip("2001:db8:0:9::2"), 2));
+        assert!(!g.request(ip("2001:db8:0:9::2"), 1));
     }
 
     #[test]

@@ -85,6 +85,60 @@ const PROOF_CACHE: usize = 128;
 /// How long a cache may keep an answer that never changes. A day rather than
 /// a year, so a wrong answer, should one ever be served, doesn't outlive a fix.
 const IMMUTABLE: &str = "public, max-age=86400, immutable";
+/// How long one write to a WebSocket client may take. A client that stopped
+/// reading would otherwise hold its session and its queue for good.
+const SEND_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+/// A public session with no subscription is closed after this long without a
+/// request: pings alone don't keep it.
+const PUBLIC_IDLE: std::time::Duration = std::time::Duration::from_secs(300);
+/// A public session is closed after this long without any frame from the
+/// client, not even a pong to our pings.
+const PUBLIC_SILENT: std::time::Duration = std::time::Duration::from_secs(900);
+/// How often a public session is checked for the two limits above and pinged.
+const PUBLIC_TICK: std::time::Duration = std::time::Duration::from_secs(30);
+/// Accounts one session of `--api-addr` may be subscribed to in all; a public
+/// listener has its own, smaller cap (`PublicConfig::max_accounts`).
+const OWN_MAX_ACCOUNTS: usize = 100_000;
+/// How much of a message that is not JSON goes back in the error reply.
+const ECHO_MAX: usize = 128;
+/// Methods the server answers itself: those of `Engine::handle`, and the two
+/// that exist only over WebSocket. Used to label metrics, so a name missing
+/// here is only counted as `other`.
+const OWN_METHODS: &[&str] = &[
+    "ping",
+    "server_info",
+    "ledger",
+    "tx",
+    "account_tx",
+    "ledger_entry",
+    "account_info",
+    "account_objects",
+    "account_lines",
+    "account_offers",
+    "mpt_holders",
+    "account_mptoken_issuances",
+    "account_mptokens",
+    "vault_info",
+    "feature",
+    "account_nfts",
+    "nft_buy_offers",
+    "nft_sell_offers",
+    "nft_info",
+    "nft_history",
+    "nfts_by_issuer",
+    "ledger_data",
+    "book_changes",
+    "proof_ledger",
+    "proof_tx",
+    "proof_entry",
+    "subscribe",
+    "unsubscribe",
+];
+
+/// Whether `method` is one the server knows: its own or one it sends to a node.
+fn known_method(method: &str) -> bool {
+    OWN_METHODS.contains(&method) || crate::forward::node_method(method)
+}
 
 type ProofCache = std::sync::Mutex<std::collections::VecDeque<(String, Map<String, Value>)>>;
 
@@ -139,6 +193,7 @@ fn too_busy() -> RpcError {
         error: "tooBusy",
         code: 9,
         message: "The server is too busy to help you now.".into(),
+        searched_all: None,
     }
 }
 
@@ -147,6 +202,7 @@ fn internal(e: impl std::fmt::Display) -> RpcError {
         error: "internal",
         code: 73,
         message: e.to_string(),
+        searched_all: None,
     }
 }
 
@@ -155,6 +211,7 @@ fn unknown_method() -> RpcError {
         error: "unknownCmd",
         code: 32,
         message: "Unknown method.".into(),
+        searched_all: None,
     }
 }
 
@@ -194,6 +251,7 @@ fn slow_down() -> RpcError {
         error: "slowDown",
         code: 10,
         message: "You are placing too much load on the server.".into(),
+        searched_all: None,
     }
 }
 
@@ -252,18 +310,20 @@ fn immutable(method: &str, params: &Map<String, Value>, result: &Result<Reply, R
         || params
             .get("ledger_index")
             .is_some_and(|v| v.is_u64() || v.as_str().is_some_and(|s| s.parse::<u32>().is_ok()));
+    // With api_version 1 a range bound wins over the ledger named and may run
+    // to the tip, which moves.
+    let ranged = params.contains_key("ledger_index_min") || params.contains_key("ledger_index_max");
     match method {
         "tx" | "proof_tx" => true,
-        // A range bound alongside the ledger is an error anyway; a marker
-        // pages within the same fixed ledger.
-        m if FIXED_BY_LEDGER.contains(&m) => fixed,
+        // A marker pages within the same fixed ledger.
+        m if FIXED_BY_LEDGER.contains(&m) => fixed && !ranged,
         _ => false,
     }
 }
 
 /// Counts a finished request and its response. A method name a client made up
-/// would be a new series each time, so names the server didn't take are
-/// counted as `other`.
+/// would be a new series each time, whatever the request ended with, so only
+/// names the server knows are labels; the rest are counted as `other`.
 fn record(
     s: &Shared,
     transport: &'static str,
@@ -276,10 +336,11 @@ fn record(
     if status == "tooBusy" {
         reject(s, "busy");
     }
-    let known = !matches!(status.as_str(), "unknownCmd" | "badSyntax")
-        && (1..=40).contains(&method.len())
-        && method.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
-    let method = if known { method } else { "other" };
+    let method = if known_method(method) {
+        method
+    } else {
+        "other"
+    };
     let forwarded = matches!(result, Ok(Reply::Forwarded(_)));
     lock(&s.metrics).api.record(
         transport,
@@ -328,6 +389,9 @@ fn error_fields(e: &RpcError, request: &Value) -> Map<String, Value> {
     m.insert("status".into(), json!("error"));
     m.insert("type".into(), json!("response"));
     m.insert("request".into(), request.clone());
+    if let Some(all) = e.searched_all {
+        m.insert("searched_all".into(), json!(all));
+    }
     m
 }
 
@@ -352,6 +416,7 @@ fn bad_syntax() -> RpcError {
         error: "badSyntax",
         code: 1,
         message: "Syntax error.".into(),
+        searched_all: None,
     }
 }
 
@@ -372,6 +437,7 @@ async fn call(
             error: "notSupported",
             code: 75,
             message: "Not supported on the public endpoint.".into(),
+            searched_all: None,
         });
     }
     if submission(&method) {
@@ -379,8 +445,10 @@ async fn call(
             return Err(unknown_method());
         };
         let params = submission_params(&method, &params)?;
-        let _permit = s.slot(&s.forwards).await?;
+        let permit = s.slot(&s.forwards).await?;
         return tokio::task::spawn_blocking(move || {
+            // Held until the node answers, also when the client has gone.
+            let _permit = permit;
             if method == "submit" {
                 f.send_transaction(&params)
             } else {
@@ -395,9 +463,10 @@ async fn call(
         let Some(f) = s.forwarder.clone() else {
             return Err(unknown_method());
         };
-        let _permit = s.slot(&s.forwards).await?;
+        let permit = s.slot(&s.forwards).await?;
         let public = s.public.is_some();
         return tokio::task::spawn_blocking(move || {
+            let _permit = permit;
             let mut r = f.forward(&method, &params)?;
             if public {
                 crate::forward::hide_node(&method, &mut r);
@@ -428,7 +497,7 @@ async fn call_own(
     let is_proof = method.starts_with("proof_");
     // Bundles have their own budget and no queue: if it is full, refuse at once so
     // that waiting bundles don't take slots from the regular API.
-    let _permit = if is_proof {
+    let permit = if is_proof {
         if s.must_step_aside() {
             return Err(too_busy());
         }
@@ -463,7 +532,11 @@ async fn call_own(
     let engine = s.engine.clone();
     let name = method.clone();
     let public = s.public.is_some();
-    let (result, spent) = tokio::task::spawn_blocking(move || {
+    let guard = s.guard.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        // The slot is held, and the time charged, until the work ends, even
+        // if the client has gone and nobody waits for the answer.
+        let _permit = permit;
         let _limit = if public {
             crate::limits::start_public(PUBLIC_REQUEST_LIMIT)
         } else {
@@ -471,11 +544,11 @@ async fn call_own(
         };
         let t = Instant::now();
         let r = engine.handle(&method, &params);
-        (r, t.elapsed())
+        guard.worked(client, t.elapsed());
+        r
     })
     .await
-    .unwrap_or_else(|e| (Err(internal(e)), std::time::Duration::ZERO));
-    s.guard.worked(client, spent);
+    .unwrap_or_else(|e| Err(internal(e)));
     if is_proof
         && let Ok(r) = &result
         && let Some(by) = r
@@ -503,6 +576,15 @@ async fn http_rpc(
     headers: HeaderMap,
     body: String,
 ) -> Response {
+    // On a task of its own: when the client disconnects, this handler is
+    // dropped, but the request it started still runs. The task keeps the
+    // client's connection slot and charges its budget until that work ends.
+    tokio::spawn(http_answer(s, peer, headers, body))
+        .await
+        .unwrap_or_else(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn http_answer(s: Shared, peer: SocketAddr, headers: HeaderMap, body: String) -> Response {
     let transport = s.transport("http", "public_http");
     let client = s.guard.client(peer.ip(), &headers);
     let Some(_connection) = s.guard.connect(client) else {
@@ -510,26 +592,31 @@ async fn http_rpc(
         record(&s, transport, "", &Err(slow_down()), Instant::now(), 0);
         return slow_down_http();
     };
+    let started = Instant::now();
     let request: Value = match serde_json::from_str(&body) {
         Ok(v @ Value::Object(_)) => v,
         _ => {
-            return (
-                axum::http::StatusCode::BAD_REQUEST,
-                "Unable to parse JSON from the request",
-            )
-                .into_response();
+            // Garbage is charged like a request, or it would be free to send.
+            if !s.guard.request(client, 1) {
+                reject(&s, "budget");
+                record(&s, transport, "", &Err(slow_down()), started, 0);
+                return slow_down_http();
+            }
+            let text = "Unable to parse JSON from the request";
+            record(&s, transport, "", &Err(bad_syntax()), started, text.len());
+            s.guard.sent(client, text.len());
+            return (axum::http::StatusCode::BAD_REQUEST, text).into_response();
         }
     };
-    let started = Instant::now();
     let method = request
         .get("method")
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_owned();
     let params = params_of(request.get("params"));
-    if let Ok(p) = &params
-        && !s.guard.request(client, weight(&method, p))
-    {
+    // Params of the wrong shape are refused below, and charged all the same.
+    let cost = params.as_ref().map_or(1, |p| weight(&method, p));
+    if !s.guard.request(client, cost) {
         reject(&s, "budget");
         record(&s, transport, &method, &Err(slow_down()), started, 0);
         return slow_down_http();
@@ -623,6 +710,10 @@ async fn ws_session(
         m.api.ws_sessions += 1;
         m.api.ws_sessions_total += 1;
     }
+    let public = s.public.is_some();
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + PUBLIC_TICK, PUBLIC_TICK);
+    let mut last_request = Instant::now();
+    let mut last_traffic = last_request;
     loop {
         tokio::select! {
             msg = socket.recv() => {
@@ -632,21 +723,37 @@ async fn ws_session(
                         // The reply to a close is queued, not sent, until the next
                         // write. Without it the client sees an abnormal close (1006),
                         // and xrpl.js then reconnects a client it had disconnected.
-                        let _ = socket.flush().await;
+                        let _ = tokio::time::timeout(SEND_LIMIT, socket.flush()).await;
                         break;
                     }
                     Some(Err(_)) | None => break,
-                    Some(Ok(_)) => continue,
+                    Some(Ok(_)) => {
+                        last_traffic = Instant::now();
+                        continue;
+                    }
                 };
+                last_request = Instant::now();
+                last_traffic = last_request;
                 let reply = ws_answer(&s, id, &text, client).await;
-                if socket.send(Message::Text(reply.into())).await.is_err() {
+                if !ws_send(&mut socket, Message::Text(reply.into())).await {
                     break;
                 }
             }
             out = rx.recv() => {
                 // Queue closed: the session was disconnected for falling behind.
                 let Some(out) = out else { break };
-                if socket.send(Message::Text(out.into())).await.is_err() {
+                if !ws_send(&mut socket, Message::Text(out.into())).await {
+                    break;
+                }
+            }
+            _ = tick.tick(), if public => {
+                let subscribed = s.hub.subscribed(id);
+                if session_expired(last_request.elapsed(), last_traffic.elapsed(), subscribed) {
+                    let _ = ws_send(&mut socket, Message::Close(None)).await;
+                    break;
+                }
+                // A live client answers a ping, so only a dead one falls silent.
+                if !ws_send(&mut socket, Message::Ping(Default::default())).await {
                     break;
                 }
             }
@@ -655,6 +762,33 @@ async fn ws_session(
     s.hub.leave(id);
     let mut m = lock(&s.metrics);
     m.api.ws_sessions = m.api.ws_sessions.saturating_sub(1);
+}
+
+/// Writes one message; `false` if the client is gone or didn't take it within
+/// `SEND_LIMIT`, and the session should end.
+async fn ws_send(socket: &mut WebSocket, msg: Message) -> bool {
+    matches!(
+        tokio::time::timeout(SEND_LIMIT, socket.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
+/// Whether a public session has outstayed its welcome: nothing at all from the
+/// client for `PUBLIC_SILENT`, or no request for `PUBLIC_IDLE` while it is
+/// subscribed to nothing.
+fn session_expired(
+    since_request: std::time::Duration,
+    since_traffic: std::time::Duration,
+    subscribed: bool,
+) -> bool {
+    since_traffic >= PUBLIC_SILENT || (!subscribed && since_request >= PUBLIC_IDLE)
+}
+
+/// The start of `text`, at most `ECHO_MAX` characters.
+fn echo_prefix(text: &str) -> &str {
+    text.char_indices()
+        .nth(ECHO_MAX)
+        .map_or(text, |(i, _)| &text[..i])
 }
 
 /// subscribe and unsubscribe for session `id`; with the ledger stream the response
@@ -671,13 +805,17 @@ async fn subscription(
         s.hub.unsubscribe(id, &r);
         return Ok(Reply::Own(Map::new()));
     }
-    if let Some(p) = &s.public
-        && s.hub.accounts_of(id) + r.accounts.len() > p.max_accounts
-    {
+    // Every door caps what one session holds: the set is copied per ledger.
+    let cap = s
+        .public
+        .as_ref()
+        .map_or(OWN_MAX_ACCOUNTS, |p| p.max_accounts);
+    if s.hub.accounts_of(id) + r.accounts.len() > cap {
         return Err(RpcError {
             error: "invalidParams",
             code: 31,
             message: "accountsTooMany".into(),
+            searched_all: None,
         });
     }
     if !r.ledger {
@@ -700,11 +838,19 @@ async fn ws_answer(s: &Shared, id: u64, text: &str, client: std::net::IpAddr) ->
     let transport = s.transport("ws", "public_ws");
     let started = Instant::now();
     let Ok(Value::Object(request)) = serde_json::from_str::<Value>(text) else {
-        let e = bad_syntax();
-        let mut m = error_fields(&e, &json!(text));
+        // Charged like a request, and only the start of the text goes back:
+        // otherwise garbage would be free and doubled on the way out.
+        let e = if s.guard.request(client, 1) {
+            bad_syntax()
+        } else {
+            reject(s, "budget");
+            slow_down()
+        };
+        let mut m = error_fields(&e, &json!(echo_prefix(text)));
         m.insert("warnings".into(), warnings());
         let body = Value::Object(m).to_string();
         record(s, transport, "", &Err(e), started, body.len());
+        s.guard.sent(client, body.len());
         return body;
     };
     let method = request
@@ -1311,6 +1457,143 @@ mod tests {
         assert!(!immutable("tx", &Map::new(), &Err(slow_down())));
         let fwd = Ok(Reply::Forwarded(Map::new()));
         assert!(!immutable("ledger", &p(json!({"ledger_index": 5})), &fwd));
+        // A range bound can reach the moving tip whatever ledger is named.
+        for bound in ["ledger_index_min", "ledger_index_max"] {
+            assert!(!immutable(
+                "account_tx",
+                &p(json!({"ledger_index": 5, bound: -1})),
+                &ok
+            ));
+        }
+        assert!(immutable("account_tx", &p(json!({"ledger_index": 5})), &ok));
+    }
+
+    #[test]
+    fn only_known_methods_are_metric_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = test_engine(dir.path());
+        // The list follows `Engine::handle`: none of its names is unknown there.
+        for m in OWN_METHODS {
+            if matches!(*m, "subscribe" | "unsubscribe") {
+                continue;
+            }
+            let unknown = engine
+                .handle(m, &Map::new())
+                .is_err_and(|e| e.error == "unknownCmd");
+            assert!(!unknown, "{m}");
+            assert!(known_method(m), "{m}");
+        }
+        for m in ["subscribe", "fee", "book_offers", "submit", "simulate"] {
+            assert!(known_method(m), "{m}");
+        }
+        for m in ["", "nope", "account_inf", "server_info2", "ACCOUNT_INFO"] {
+            assert!(!known_method(m), "{m}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_made_up_method_is_counted_as_other_whatever_the_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let metrics = metrics::Shared::default();
+        let (own, _) = apps(
+            Arc::new(test_engine(dir.path())),
+            None,
+            metrics.clone(),
+            ServeConfig::default(),
+            None,
+        );
+        let addr = listen(own).await;
+        let body = r#"{"method":"made_up","params":[{"api_version":9}]}"#;
+        let (_, reply) = post(addr, body.to_owned()).await;
+        assert!(reply.contains("invalid_API_version"), "{reply}");
+        let m = lock(&metrics);
+        assert!(
+            m.api
+                .requests
+                .keys()
+                .all(|(_, method, _)| method == "other")
+        );
+        assert_eq!(m.api.requests.len(), 1);
+    }
+
+    #[test]
+    fn public_sessions_expire_when_idle_or_silent() {
+        use std::time::Duration;
+        let s = Duration::from_secs;
+        // No subscription: a request now and then keeps the session.
+        assert!(!session_expired(s(10), s(10), false));
+        assert!(session_expired(PUBLIC_IDLE, s(1), false));
+        // Subscribed: no requests are needed, but the client must be alive.
+        assert!(!session_expired(PUBLIC_IDLE * 10, s(1), true));
+        assert!(session_expired(PUBLIC_IDLE * 10, PUBLIC_SILENT, true));
+    }
+
+    #[test]
+    fn only_the_start_of_garbage_is_echoed() {
+        assert_eq!(echo_prefix("abc"), "abc");
+        let long = "\u{e9}".repeat(ECHO_MAX + 50);
+        let cut = echo_prefix(&long);
+        assert_eq!(cut.chars().count(), ECHO_MAX);
+    }
+
+    #[tokio::test]
+    async fn garbage_over_websocket_is_charged_and_not_echoed_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ServeConfig {
+            own_limits: GuardConfig {
+                max_requests: Some(1),
+                sweep: std::time::Duration::from_secs(3600),
+                ..GuardConfig::default()
+            },
+            ..ServeConfig::default()
+        };
+        let (own, _) = apps(
+            Arc::new(test_engine(dir.path())),
+            None,
+            metrics::Shared::default(),
+            config,
+            None,
+        );
+        let addr = listen(own).await;
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/"))
+            .await
+            .unwrap();
+        let garbage = "x".repeat(10_000);
+        ws.send(Client::Text(garbage.clone().into())).await.unwrap();
+        let Some(Ok(Client::Text(reply))) = ws.next().await else {
+            panic!("no reply");
+        };
+        assert!(reply.contains("badSyntax"), "{reply}");
+        assert!(reply.len() < 1000, "{}", reply.len());
+        // The budget of one request is spent: the next one is refused.
+        ws.send(Client::Text(garbage.into())).await.unwrap();
+        let Some(Ok(Client::Text(reply))) = ws.next().await else {
+            panic!("no reply");
+        };
+        assert!(reply.contains("slowDown"), "{reply}");
+    }
+
+    #[tokio::test]
+    async fn garbage_over_http_is_charged() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = ServeConfig {
+            own_limits: GuardConfig {
+                max_requests: Some(1),
+                sweep: std::time::Duration::from_secs(3600),
+                ..GuardConfig::default()
+            },
+            ..ServeConfig::default()
+        };
+        let (own, _) = apps(
+            Arc::new(test_engine(dir.path())),
+            None,
+            metrics::Shared::default(),
+            config,
+            None,
+        );
+        let addr = listen(own).await;
+        assert_eq!(post(addr, "[1]".to_owned()).await.0, 400);
+        assert_eq!(post(addr, "nope".to_owned()).await.0, 503);
     }
 
     #[tokio::test]

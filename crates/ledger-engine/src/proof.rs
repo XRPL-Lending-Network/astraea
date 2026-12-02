@@ -47,6 +47,7 @@ fn err(error: &'static str, code: i32, message: impl Into<String>) -> RpcError {
         error,
         code,
         message: message.into(),
+        searched_all: None,
     }
 }
 
@@ -367,7 +368,10 @@ impl Engine {
             .collect();
         let path = prove(&leaves, &id)
             .ok_or_else(|| internal("could not build the transaction path".into()))?;
-        let (tx, meta) = &l.transactions[pos as usize];
+        let (tx, meta) = l
+            .transactions
+            .get(pos as usize)
+            .ok_or_else(|| internal("no transaction at this position".into()))?;
         let proof = TxProof::new(&l.header, tx, meta, &path);
         let (b, anchor) = self.bundle(seq, vec![proof], Vec::new())?;
         self.answer(

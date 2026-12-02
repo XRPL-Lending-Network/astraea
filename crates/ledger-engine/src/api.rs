@@ -26,10 +26,59 @@ use crate::xrpl_json::{self, definitions};
 
 /// Seconds from the Unix epoch to the XRPL epoch (2000-01-01).
 const RIPPLE_EPOCH: i64 = 946_684_800;
+/// First mainnet ledger whose metadata records DeliveredAmount (rippled's
+/// DeliveredAmount.h, Clio's getDeliveredAmount).
+const FIRST_LEDGER_WITH_DELIVERED_AMOUNT: u32 = 4_594_095;
 const ACCOUNT_TX_LIMIT_DEFAULT: usize = 200;
 const ACCOUNT_TX_LIMIT_MAX: usize = 1000;
 /// How often the history directory is checked for new cold files.
 const COLD_RESCAN: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// What a successful payment delivered, as rippled and Clio report it: the
+/// DeliveredAmount of the metadata; without it the Amount, but only from the
+/// ledger where partial payments began to record what they delivered. In
+/// older mainnet ledgers it is unknown. Other networks started after that.
+fn delivered_amount(
+    tx: &serde_json::Map<String, Value>,
+    meta: &serde_json::Map<String, Value>,
+    network_id: u32,
+    seq: u32,
+) -> Value {
+    let amount_is_delivered = network_id != 0 || seq >= FIRST_LEDGER_WITH_DELIVERED_AMOUNT;
+    meta.get("DeliveredAmount")
+        .or_else(|| tx.get("Amount").filter(|_| amount_is_delivered))
+        .cloned()
+        .unwrap_or_else(|| json!("unavailable"))
+}
+
+/// `min_ledger` and `max_ledger` of `tx`, as Clio checks them: unsigned
+/// integers; when both are given, in order and at most 1000 ledgers apart.
+fn tx_window(p: &Map<String, Value>) -> Res<Option<(u32, u32)>> {
+    let bound = |name: &str| -> Res<Option<u32>> {
+        match p.get(name) {
+            None => Ok(None),
+            Some(v) => v
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .map(Some)
+                .ok_or_else(|| invalid_params("Invalid parameters.")),
+        }
+    };
+    let (Some(lo), Some(hi)) = (bound("min_ledger")?, bound("max_ledger")?) else {
+        return Ok(None);
+    };
+    if lo > hi {
+        return Err(rpc_err("invalidLgrRange", 79, "Ledger range is invalid."));
+    }
+    if hi - lo > 1000 {
+        return Err(rpc_err(
+            "excessiveLgrRange",
+            78,
+            "Ledger range exceeds 1000.",
+        ));
+    }
+    Ok(Some((lo, hi)))
+}
 
 /// Response error: code, number and message, as in Clio.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +86,9 @@ pub struct RpcError {
     pub error: &'static str,
     pub code: i32,
     pub message: String,
+    /// `tx` only: whether the whole `min_ledger..=max_ledger` window the
+    /// client named is on this server, as Clio reports with txnNotFound.
+    pub searched_all: Option<bool>,
 }
 
 pub(crate) fn rpc_err(error: &'static str, code: i32, message: impl Into<String>) -> RpcError {
@@ -44,6 +96,7 @@ pub(crate) fn rpc_err(error: &'static str, code: i32, message: impl Into<String>
         error,
         code,
         message: message.into(),
+        searched_all: None,
     }
 }
 
@@ -345,10 +398,12 @@ impl Engine {
         let by_index = match p.get("ledger_index") {
             None | Some(Value::Null) => None,
             Some(Value::String(s)) if s == "validated" => None,
+            // Clio: a negative number is a ledger that does not exist.
+            Some(v) if v.as_i64().is_some_and(|i| i < 0) => return Err(lgr_not_found()),
             Some(v) => Some(as_u32(v).ok_or_else(|| invalid_params("ledgerIndexMalformed"))?),
         };
         let seq = match (by_hash, by_index) {
-            (Some(h), Some(i)) if h != i => return Err(lgr_not_found()),
+            // Clio answers by the hash and does not compare the index with it.
             (Some(h), _) => h,
             (None, Some(i)) => i,
             (None, None) => max,
@@ -464,11 +519,7 @@ impl Engine {
         let success = m.get("TransactionResult").and_then(Value::as_str) == Some("tesSUCCESS");
 
         if success && matches!(tt.as_str(), "Payment" | "CheckCash" | "AccountDelete") {
-            let delivered = m
-                .get("DeliveredAmount")
-                .or_else(|| t.get("Amount"))
-                .cloned()
-                .unwrap_or_else(|| json!("unavailable"));
+            let delivered = delivered_amount(&t, &m, self.network_id, seq);
             m.insert("delivered_amount".into(), delivered);
         }
         if tt == "Payment"
@@ -649,6 +700,21 @@ impl Engine {
     }
 
     fn ledger_rpc(&self, p: &Map<String, Value>, api: u32) -> Res<Map<String, Value>> {
+        // Clio does not dump the state: both flags must be booleans, and
+        // `true` is refused before the ledger is looked up.
+        for field in ["full", "accounts"] {
+            match p.get(field) {
+                None | Some(Value::Bool(false)) => {}
+                Some(Value::Bool(true)) => {
+                    return Err(rpc_err(
+                        "notSupported",
+                        75,
+                        format!("Not supported field '{field}'s value 'true'"),
+                    ));
+                }
+                Some(_) => return Err(invalid_params("Invalid parameters.")),
+            }
+        }
         let seq = self.resolve(p)?;
         let (raw, h) = self.header(seq)?;
         let binary = as_bool(p.get("binary"));
@@ -730,6 +796,16 @@ impl Engine {
     }
 
     fn tx(&self, p: &Map<String, Value>, api: u32) -> Res<Map<String, Value>> {
+        let window = tx_window(p)?;
+        // Clio adds `searched_all` to txnNotFound when the client named a
+        // window: whether all of it is on this server.
+        let not_found = || {
+            let mut e = rpc_err("txnNotFound", 29, "Transaction not found.");
+            if let Some((lo, hi)) = window {
+                e.searched_all = Some(self.range().is_ok_and(|(min, max)| min <= lo && hi <= max));
+            }
+            e
+        };
         let (seq, pos) = match (p.get("transaction"), p.get("ctid")) {
             (Some(_), Some(_)) | (None, None) => return Err(invalid_params("Invalid parameters.")),
             (Some(t), None) => {
@@ -743,9 +819,7 @@ impl Engine {
                     .ok_or_else(|| invalid_params("transactionMalformed"))?;
                 match self.state.tx_location(&id).map_err(internal)? {
                     Some(at) => at,
-                    None => self
-                        .cold_tx(&id)?
-                        .ok_or_else(|| rpc_err("txnNotFound", 29, "Transaction not found."))?,
+                    None => self.cold_tx(&id)?.ok_or_else(not_found)?,
                 }
             }
             (None, Some(c)) => {
@@ -767,13 +841,9 @@ impl Engine {
                     ));
                 }
                 // A request out of time is not a missing transaction.
-                let l = self.ledger(seq).map_err(|e| {
-                    if e.error == "tooBusy" {
-                        e
-                    } else {
-                        rpc_err("txnNotFound", 29, "Transaction not found.")
-                    }
-                })?;
+                let l = self
+                    .ledger(seq)
+                    .map_err(|e| if e.error == "tooBusy" { e } else { not_found() })?;
                 let pos = l
                     .transactions
                     .iter()
@@ -783,13 +853,13 @@ impl Engine {
                             .and_then(|m| m.get("TransactionIndex").and_then(Value::as_u64))
                             == Some(u64::from(index))
                     })
-                    .ok_or_else(|| rpc_err("txnNotFound", 29, "Transaction not found."))?;
+                    .ok_or_else(not_found)?;
                 (seq, pos as u32)
             }
         };
         let (min, max) = self.range()?;
         if seq < min || seq > max {
-            return Err(rpc_err("txnNotFound", 29, "Transaction not found."));
+            return Err(not_found());
         }
         let l = self.ledger(seq)?;
         let (tx, meta) = l
@@ -1657,6 +1727,63 @@ fn nft_synthetic(tt: &str, tx: &Map<String, Value>, meta: &mut Map<String, Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tx_window_follows_clio() {
+        let w = |v: Value| tx_window(v.as_object().unwrap());
+        assert_eq!(w(json!({})), Ok(None));
+        assert_eq!(w(json!({"min_ledger": 5})), Ok(None));
+        assert_eq!(
+            w(json!({"min_ledger": 5, "max_ledger": 1005})),
+            Ok(Some((5, 1005)))
+        );
+        assert_eq!(
+            w(json!({"min_ledger": 5, "max_ledger": 5})),
+            Ok(Some((5, 5)))
+        );
+        assert_eq!(
+            w(json!({"min_ledger": 5, "max_ledger": 1006}))
+                .unwrap_err()
+                .error,
+            "excessiveLgrRange"
+        );
+        assert_eq!(
+            w(json!({"min_ledger": 6, "max_ledger": 5}))
+                .unwrap_err()
+                .error,
+            "invalidLgrRange"
+        );
+        for bad in [json!("5"), json!(-1), json!(1.5), json!(5_000_000_000u64)] {
+            assert_eq!(
+                w(json!({"min_ledger": bad, "max_ledger": 10}))
+                    .unwrap_err()
+                    .error,
+                "invalidParams"
+            );
+        }
+    }
+
+    #[test]
+    fn delivered_amount_is_unknown_in_old_mainnet_ledgers() {
+        let tx = json!({"Amount": "6000000"});
+        let tx = tx.as_object().unwrap();
+        let none = serde_json::Map::new();
+        let with = json!({"DeliveredAmount": "5"});
+        let with = with.as_object().unwrap();
+        // Ledger 970010 on mainnet: Clio answers "unavailable".
+        assert_eq!(
+            delivered_amount(tx, &none, 0, 970_010),
+            json!("unavailable")
+        );
+        assert_eq!(delivered_amount(tx, &none, 0, 4_594_095), json!("6000000"));
+        assert_eq!(delivered_amount(tx, &none, 2, 100), json!("6000000"));
+        assert_eq!(delivered_amount(tx, with, 0, 970_010), json!("5"));
+        // CheckCash and AccountDelete carry no Amount.
+        assert_eq!(
+            delivered_amount(&none, &none, 0, 90_000_000),
+            json!("unavailable")
+        );
+    }
 
     /// Which transactions of an account Clio keeps for `mpt_issuance_id` and
     /// `tx_type` (tests/fixtures/account-tx-filters.json, real mainnet history
