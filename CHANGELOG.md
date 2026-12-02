@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.6.5
+
+A review of the whole code base after 0.6.1: answers that differed from Clio, what an anonymous client could cost the server, what a crash in the middle of a write could leave behind, and what the verifier accepted. Most items have a test; the ones that need a client hanging up mid-request or a stalled socket do not.
+
+Answers, compared with public Clio:
+
+- `delivered_amount` is `unavailable` for a payment without `DeliveredAmount` in a mainnet ledger before 4594095, as in rippled and Clio; Astraea gave the `Amount`. This touches `ledger`, `tx` and `account_tx` on ledgers of 2013 and early 2014. The Clio check found it on ledger 970010.
+- `tx` checks `min_ledger` and `max_ledger` as Clio does: both must be unsigned integers, `invalidLgrRange` when they are out of order, `excessiveLgrRange` when more than 1000 apart, and `searched_all` beside `txnNotFound`, true when the whole window is on this server. They were ignored.
+- A `ledger_hash` wins over a `ledger_index` given beside it, as in Clio; Astraea answered `lgrNotFound` when the two named different ledgers. A negative `ledger_index` is a missing ledger (`lgrNotFound`), not a malformed one.
+- `ledger` refuses `full: true` and `accounts: true` with `notSupported` and anything but a boolean there with `invalidParams`, as Clio does; they were ignored.
+- `nft_history` answers `ledgerIndexMalformed` for a malformed `ledger_index` instead of ignoring it.
+
+The public door:
+
+- Metrics are labelled only with methods the server knows. A made-up method name that got any error but `unknownCmd` (a wrong `api_version`, `slowDown`) used to become a label of its own, so the series, the memory behind them and `/metrics` could be grown without bound.
+- A request's slot is held until its work ends. When an HTTP client hung up, the slot was freed while the work went on, so the limits on concurrent work did not hold against clients that connect, ask and leave.
+- A public WebSocket session with no subscription and no request for 5 minutes, or with no frame at all for 15, is closed, and a write to a client that does not read gives up after 30 seconds. Idle sessions could hold all the public session slots.
+- Text that is not JSON is charged to the client's budget and only its first 128 characters are echoed back; a body that is not an object is charged too.
+- An IPv6 client is limited by its /64, not by each address in it.
+- `account_tx` with a range bound no longer gets `Cache-Control: immutable`: with `api_version: 1` the range wins over the ledger given beside it and runs to the moving tip.
+- Forwarding to the node stops for all clients only when no node can be reached, not when one request got no usable answer; `full` and `accounts` are not passed on with a forwarded `ledger`; the forward cache drops expired entries and skips very long keys.
+- Catching up after a confirmation lag waits for subscriber queues to drain between ledgers instead of dropping subscribers that were keeping up.
+- The accounts one session subscribes to are capped on every listener.
+
+The loader:
+
+- The confirmation window follows the ledger a fifth of the validators on the lists now in effect have reached. Before, one validation from any key ever listed, with a far-future sequence, moved the window, and confirmation stopped until a restart.
+- Validations from unknown keys have their own room per ledger and cannot use up the room of listed validators.
+- An evidence anchor is written only when the raw validations kept for it reach quorum, and raw validations are kept as long as the checked ones (4096 ledgers, about 50 MB). A loader more than 512 ledgers behind the stream used to write empty anchors, and proofs in that window answered `noEvidence`.
+- The validations stream reconnects quickly again after a session that stayed healthy for 5 minutes; after six disconnects every reconnect used to wait a minute.
+- The tree-history backfill tries again after a failure, as the NFT one does.
+- The NFT index of a store whose history starts late is seeded from its state. A backfill try that ran while the history was still empty left a mark below the first ledger of the history and waited for those ledgers forever (a devnet instance logged it every ten minutes); now such a try writes nothing, and a mark below the history is dropped.
+
+History and its tools:
+
+- `history-convert` names its change files `.new` only after they verify, so `history-swap` cannot install a failed or unfinished conversion.
+- A hot segment left empty by a crash at its creation is skipped at start instead of failing the directory; the new files are synced.
+- Cold segments, cold index partitions and the version index are staged and renamed so that a crash at any point of a rewrite, a recode or a rebuild leaves a directory that opens; an interrupted recode is finished on the next run. A segment or partition whose files match no manifest is skipped with a warning instead of failing the directory.
+- A cold segment or index partition replaced under the same first ledger is re-read by a running server.
+- A failed directory scan keeps the previous set of segments instead of installing an empty one.
+- The legacy block reader checks offsets and lengths from disk before using them.
+
+Proofs, the validation archive and the block decoder:
+
+- A transaction proof whose path is longer than a key is rejected; it used to panic the verifier.
+- Validations and manifests must be in canonical form: minimal field headers, fields in order, no field twice. A package of real validations from the public endpoint verifies as before.
+- `witness-verify quorum` uses, for each publisher, the newest list in effect at the ledger time (a pending or expired list was used), does not assess a ledger when a publisher has no list (the UNL silently shrank), and takes the Negative UNL only from the flag ledger just before the ledger.
+- The archive journal rolls a partial write back before trying again (a retry after a full disk repeated the whole buffer behind a torn record), treats a zero-filled tail as torn, and a crash between the last two steps of sealing no longer stops the archiver at start. One oversize record during warm-up no longer discards the records buffered with it.
+- The block decoder bounds the transaction and patch counts of a block in total before it allocates.
+
+The release binary keeps its symbol table (debug info is still stripped), so a running server can be profiled.
+
 ## 0.6.1
 
 - `account_lines`, `account_mptokens` and `account_mptoken_issuances` answer a malformed `account` with the message `Account malformed.`, as Clio does for these three methods, instead of `accountMalformed`, which Clio keeps for `account_info` and `account_objects`. The error code (`actMalformed`, 35) was already the same. The full Clio check after the 0.6.0 deployment found it; a test pins the message, and the check now sends a malformed account to all three.

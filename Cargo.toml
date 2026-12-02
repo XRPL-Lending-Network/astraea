@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.6.5"
 edition = "2024"
 rust-version = "1.99"
 repository = "https://github.com/XRPL-Lending-Network/astraea"
@@ -48,4 +48,4 @@ expect_used = "warn"
 [profile.release]
 lto = "thin"
 codegen-units = 1
-strip = "symbols"
+strip = "debuginfo"
