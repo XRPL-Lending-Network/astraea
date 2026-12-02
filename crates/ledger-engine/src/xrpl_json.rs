@@ -40,10 +40,26 @@ const GRANULAR_PERMISSIONS: [&str; 12] = [
 #[derive(Debug)]
 pub struct Definitions {
     fields: HashMap<(u16, u16), String>,
+    /// The same names by `type << 8 | field` for the small codes nearly
+    /// every field has: naming a field is the most frequent lookup of all,
+    /// and an index costs less than a hash.
+    quick: Vec<Option<String>>,
     transaction_types: HashMap<u16, String>,
     ledger_entry_types: HashMap<u16, String>,
     results: HashMap<i32, String>,
     permission_value: Option<(u16, u16)>,
+}
+
+const QUICK_TYPES: u16 = 64;
+
+fn quick_names(fields: &HashMap<(u16, u16), String>) -> Vec<Option<String>> {
+    let mut quick = vec![None; usize::from(QUICK_TYPES) << 8];
+    for (&(t, f), name) in fields {
+        if t < QUICK_TYPES && f < 256 {
+            quick[usize::from(t) << 8 | usize::from(f)] = Some(name.clone());
+        }
+    }
+    quick
 }
 
 fn load() -> Result<Definitions, String> {
@@ -88,6 +104,7 @@ fn load() -> Result<Definitions, String> {
             .collect()
     };
     Ok(Definitions {
+        quick: quick_names(&fields),
         fields,
         transaction_types: u16s(invert("TRANSACTION_TYPES")?),
         ledger_entry_types: u16s(invert("LEDGER_ENTRY_TYPES")?),
@@ -510,10 +527,15 @@ fn field_value(d: &Definitions, f: &Field<'_>) -> Result<Value, String> {
 }
 
 fn name(d: &Definitions, f: &Field<'_>) -> Result<String, String> {
-    d.fields
-        .get(&(f.id.type_code, f.id.field_code))
+    let (t, c) = (f.id.type_code, f.id.field_code);
+    let found = if t < QUICK_TYPES && c < 256 {
+        d.quick[usize::from(t) << 8 | usize::from(c)].as_ref()
+    } else {
+        d.fields.get(&(t, c))
+    };
+    found
         .cloned()
-        .ok_or_else(|| format!("unknown field {}:{}", f.id.type_code, f.id.field_code))
+        .ok_or_else(|| format!("unknown field {t}:{c}"))
 }
 
 /// A whole STObject as JSON.
@@ -577,6 +599,16 @@ mod tests {
         assert_eq!(d.ledger_entry_type(0x61), Some("AccountRoot"));
         assert_eq!(d.result(0), Some("tesSUCCESS"));
         assert_eq!(d.fields.get(&(8, 1)).map(String::as_str), Some("Account"));
+        // The quick table and the map name every field the same way.
+        for (&(t, f), n) in &d.fields {
+            if t < QUICK_TYPES && f < 256 {
+                assert_eq!(
+                    d.quick[usize::from(t) << 8 | usize::from(f)].as_ref(),
+                    Some(n)
+                );
+            }
+        }
+        assert!(d.quick.iter().flatten().count() > 100);
     }
 
     #[test]
