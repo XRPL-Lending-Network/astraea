@@ -260,12 +260,14 @@ pub fn amount(v: &[u8]) -> Value {
     }
 }
 
-/// Number: an i64 mantissa and i32 exponent, normalized to the range
-/// [10^15, 10^16), as Number in xrpld with the small mantissa range.
+/// Number: an i64 mantissa and i32 exponent, written as xrpld 3.4 and
+/// Clio 2.9 write it, in the large mantissa range [10^18, 10^19): every
+/// digit of the mantissa is kept. The small range kept 16 and cut a loan's
+/// `PeriodicPayment` of 0.7500118912096949235 to 0.7500118912096949.
 pub fn number(v: &[u8]) -> String {
     let m = i64::from_be_bytes(v[..8].try_into().unwrap_or_default());
     let e = i32::from_be_bytes(v[8..12].try_into().unwrap_or_default());
-    number_text(m < 0, u128::from(m.unsigned_abs()), e, 15)
+    number_text(m < 0, u128::from(m.unsigned_abs()), e, 18)
 }
 
 /// `to_string(Number)` in xrpld for a mantissa range of [10^log, 10^(log+1)):
@@ -614,6 +616,15 @@ mod tests {
             v
         };
         assert_eq!(number(&enc(15, -1)), "1.5");
+        // All 19 digits of a devnet loan's PeriodicPayment, as xrpld gives it.
+        assert_eq!(
+            number(&enc(7_500_118_912_096_949_235, -19)),
+            "0.7500118912096949235"
+        );
+        assert_eq!(
+            number(&enc(3_333_333_333_333_333_333, -15)),
+            "3333.333333333333333"
+        );
         assert_eq!(number(&enc(-2, 0)), "-2");
         assert_eq!(number(&enc(0, 5)), "0");
     }

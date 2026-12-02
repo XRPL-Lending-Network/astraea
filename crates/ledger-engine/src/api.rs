@@ -34,6 +34,42 @@ const ACCOUNT_TX_LIMIT_MAX: usize = 1000;
 /// How often the history directory is checked for new cold files.
 const COLD_RESCAN: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// `account_flags` of `account_info`: name, AccountRoot flag, and the
+/// amendment that introduced the flag, if one did.
+const ACCOUNT_FLAGS: [(&str, u64, Option<&str>); 15] = [
+    ("defaultRipple", 0x0080_0000, None),
+    ("depositAuth", 0x0100_0000, None),
+    ("disableMasterKey", 0x0010_0000, None),
+    ("disallowIncomingXRP", 0x0008_0000, None),
+    ("globalFreeze", 0x0040_0000, None),
+    ("noFreeze", 0x0020_0000, None),
+    ("passwordSpent", 0x0001_0000, None),
+    ("requireAuthorization", 0x0004_0000, None),
+    ("requireDestinationTag", 0x0002_0000, None),
+    (
+        "disallowIncomingNFTokenOffer",
+        0x0400_0000,
+        Some("DisallowIncoming"),
+    ),
+    (
+        "disallowIncomingCheck",
+        0x0800_0000,
+        Some("DisallowIncoming"),
+    ),
+    (
+        "disallowIncomingPayChan",
+        0x1000_0000,
+        Some("DisallowIncoming"),
+    ),
+    (
+        "disallowIncomingTrustline",
+        0x2000_0000,
+        Some("DisallowIncoming"),
+    ),
+    ("allowTrustLineClawback", 0x8000_0000, Some("Clawback")),
+    ("allowTrustLineLocking", 0x4000_0000, Some("TokenEscrow")),
+];
+
 /// What a successful payment delivered, as rippled and Clio report it: the
 /// DeliveredAmount of the metadata; without it the Amount, but only from the
 /// ledger where partial payments began to record what they delivered. In
@@ -1382,6 +1418,25 @@ impl Engine {
     /// with `enabled` read from the Amendments object of the ledger and
     /// `supported` from the table (crate::amendments). One amendment by
     /// `feature`, its name or ID; the admin part (`vetoed`) is refused.
+    /// IDs (upper-case hex) in the Amendments object of ledger `seq`.
+    fn enabled_amendments(&self, seq: u32) -> Res<Vec<String>> {
+        let key = keylet(b'f', &[]);
+        Ok(match self.state.get(&key, seq).map_err(internal)? {
+            Some(data) => xrpl_json::ledger_entry(&key, &data)
+                .map_err(internal)?
+                .get("Amendments")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_uppercase)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            None => Vec::new(),
+        })
+    }
+
     fn feature(&self, p: &Map<String, Value>) -> Res<Map<String, Value>> {
         if p.contains_key("vetoed") {
             return Err(rpc_err(
@@ -1418,21 +1473,7 @@ impl Engine {
         };
         let seq = self.resolve_old_state(p)?;
         let (_, h) = self.header(seq)?;
-        let key = keylet(b'f', &[]);
-        let enabled: Vec<String> = match self.state.get(&key, seq).map_err(internal)? {
-            Some(data) => xrpl_json::ledger_entry(&key, &data)
-                .map_err(internal)?
-                .get("Amendments")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_uppercase)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            None => Vec::new(),
-        };
+        let enabled = self.enabled_amendments(seq)?;
         let mut features = Map::new();
         for (id, name, supported) in chosen {
             let on = enabled.contains(&id);
@@ -1471,26 +1512,18 @@ impl Engine {
         let mut node = xrpl_json::ledger_entry(&key, &data).map_err(internal)?;
         gravatar(&mut node);
         let flags = node.get("Flags").and_then(Value::as_u64).unwrap_or(0);
-        const FLAGS: [(&str, u64); 15] = [
-            ("defaultRipple", 0x0080_0000),
-            ("depositAuth", 0x0100_0000),
-            ("disableMasterKey", 0x0010_0000),
-            ("disallowIncomingXRP", 0x0008_0000),
-            ("globalFreeze", 0x0040_0000),
-            ("noFreeze", 0x0020_0000),
-            ("passwordSpent", 0x0001_0000),
-            ("requireAuthorization", 0x0004_0000),
-            ("requireDestinationTag", 0x0002_0000),
-            ("disallowIncomingNFTokenOffer", 0x0400_0000),
-            ("disallowIncomingCheck", 0x0800_0000),
-            ("disallowIncomingPayChan", 0x1000_0000),
-            ("disallowIncomingTrustline", 0x2000_0000),
-            ("allowTrustLineClawback", 0x8000_0000),
-            ("allowTrustLineLocking", 0x4000_0000),
-        ];
-        let account_flags: Map<String, Value> = FLAGS
+        // Clio shows a flag that came with an amendment only when that
+        // amendment is in the ledger's Amendments object. On a network
+        // started by an xrpld that had already retired the amendment it never
+        // gets there, and Clio leaves the flag out.
+        let enabled = self.enabled_amendments(seq)?;
+        let account_flags: Map<String, Value> = ACCOUNT_FLAGS
             .iter()
-            .map(|(n, f)| ((*n).to_owned(), json!(flags & f != 0)))
+            .filter(|(_, _, amendment)| {
+                amendment
+                    .is_none_or(|a| enabled.contains(&hex::encode_upper(sha512_half(a.as_bytes()))))
+            })
+            .map(|(n, f, _)| ((*n).to_owned(), json!(flags & f != 0)))
             .collect();
         let pseudo = ["AMMID", "VaultID", "LoanBrokerID"]
             .iter()

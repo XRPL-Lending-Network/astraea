@@ -11,6 +11,8 @@ Answers, compared with public Clio:
 - A `ledger_hash` wins over a `ledger_index` given beside it, as in Clio; Astraea answered `lgrNotFound` when the two named different ledgers. A negative `ledger_index` is a missing ledger (`lgrNotFound`), not a malformed one.
 - `ledger` refuses `full: true` and `accounts: true` with `notSupported` and anything but a boolean there with `invalidParams`, as Clio does; they were ignored.
 - `nft_history` answers `ledgerIndexMalformed` for a malformed `ledger_index` instead of ignoring it.
+- A Number field keeps every digit of its mantissa, as xrpld 3.4 and Clio 2.9 write it: a loan's `PeriodicPayment` is `0.7500118912096949235`, where Astraea gave `0.7500118912096949`. This touches the Number fields of loans, loan brokers and vaults wherever an object is shown. The Clio check against public Clio on devnet found it on 38 of 40 loans.
+- `account_info` shows `disallowIncoming*`, `allowTrustLineClawback` and `allowTrustLineLocking` in `account_flags` only when the amendment that brought the flag is in the ledger's Amendments object, as Clio does. On mainnet nothing changes; on a network started by an xrpld that had already retired DisallowIncoming and Clawback, Clio leaves those flags out, and Astraea now does too.
 
 The public door:
 
