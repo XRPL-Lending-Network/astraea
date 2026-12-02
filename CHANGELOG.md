@@ -52,6 +52,10 @@ Proofs, the validation archive and the block decoder:
 - The archive journal rolls a partial write back before trying again (a retry after a full disk repeated the whole buffer behind a torn record), treats a zero-filled tail as torn, and a crash between the last two steps of sealing no longer stops the archiver at start. One oversize record during warm-up no longer discards the records buffered with it.
 - The block decoder bounds the transaction and patch counts of a block in total before it allocates.
 
+Speed:
+
+- A `ledger` answer with expanded transactions costs about a quarter less processor time: 235 to 175 microseconds per request in JSON and 137 to 110 in binary, on a devnet instance, 60000 requests over 460 ledgers, three runs each. The answer is moved into the response instead of being copied, the response is written straight into one buffer, each thread remembers the account addresses it encoded last, hashes and blobs are written as hex through a table, and a field is named through an index instead of a hash. The same code serves `tx`, `account_tx` and the transaction streams. The answers are unchanged: the Clio check passes as before.
+
 The release binary keeps its symbol table (debug info is still stripped), so a running server can be profiled.
 
 ## 0.6.1
