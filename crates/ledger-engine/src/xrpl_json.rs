@@ -308,18 +308,32 @@ pub fn amount(v: &[u8]) -> Value {
     }
 }
 
-/// Number: an i64 mantissa and i32 exponent, written as xrpld 3.4 and
-/// Clio 2.9 write it, in the large mantissa range [10^18, 10^19): every
-/// digit of the mantissa is kept. The small range kept 16 and cut a loan's
-/// `PeriodicPayment` of 0.7500118912096949235 to 0.7500118912096949.
+/// Number: an i64 mantissa and i32 exponent, written as xrpld writes it
+/// (`STNumber::getText`): the bytes become a `Number` in the large mantissa
+/// range [10^18, 10^19), which keeps every digit an i64 holds, and
+/// `to_string(Number)` prints it. The small range [10^15, 10^16) kept 16
+/// digits: a loan's `PeriodicPayment` of 333333.6250635711767 came out as
+/// 333333.6250635711, and a vault's `AssetsTotal` of 50000000000000007 as
+/// 5e16.
 pub fn number(v: &[u8]) -> String {
     let m = i64::from_be_bytes(v[..8].try_into().unwrap_or_default());
     let e = i32::from_be_bytes(v[8..12].try_into().unwrap_or_default());
-    number_text(m < 0, u128::from(m.unsigned_abs()), e, 18)
+    // A Number holds no mantissa strictly between i64::MAX and i64::MAX + 3.
+    // The bytes can hold one such value, -2^63, and xrpld reads it as
+    // -(2^63 - 1) (`Number::Guard::pushOverflow` and `doRoundUp`, rounding to
+    // nearest). xrpld never writes it.
+    let abs = m.unsigned_abs().min(i64::MAX.unsigned_abs());
+    number_text(m < 0, u128::from(abs), e, 18)
 }
 
-/// `to_string(Number)` in xrpld for a mantissa range of [10^log, 10^(log+1)):
-/// 15 is the small range, 18 the large one.
+/// The exponents a normalized `Number` can have (`Number::kMinExponent`,
+/// `Number::kMaxExponent`).
+const NUMBER_MIN_EXPONENT: i32 = -32768;
+const NUMBER_MAX_EXPONENT: i32 = 32768;
+
+/// `Number{mantissa, exponent}` and then `to_string(Number)` in xrpld, for a
+/// mantissa range of [10^log, 10^(log+1)): 15 is the small range, 18 the
+/// large one. xrpld's default, outside a transaction, is the large one.
 pub(crate) fn number_text(negative: bool, mantissa: u128, exponent: i32, range_log: i32) -> String {
     if mantissa == 0 {
         return "0".into();
@@ -327,20 +341,26 @@ pub(crate) fn number_text(negative: bool, mantissa: u128, exponent: i32, range_l
     let min = 10u128.pow(range_log as u32);
     let max = min * 10 - 1;
     let (mut mantissa, mut exponent) = (mantissa, exponent);
-    while mantissa < min {
+    // `doNormalize`: the mantissa is brought into the range; a value too
+    // small for the least exponent is zero.
+    while mantissa < min && exponent > NUMBER_MIN_EXPONENT {
         mantissa *= 10;
         exponent -= 1;
     }
     while mantissa > max {
         mantissa /= 10;
-        exponent += 1;
+        exponent = exponent.saturating_add(1);
+    }
+    if mantissa < min || exponent < NUMBER_MIN_EXPONENT {
+        return "0".into();
     }
     let mut ret = String::new();
     if negative {
         ret.push('-');
     }
+    // Scientific notation for exponents that are too small or too large.
     if exponent != 0 && (exponent < -(range_log + 10) || exponent > -(range_log - 10)) {
-        while mantissa % 10 == 0 {
+        while mantissa % 10 == 0 && exponent < NUMBER_MAX_EXPONENT {
             mantissa /= 10;
             exponent += 1;
         }
@@ -704,5 +724,85 @@ mod tests {
         );
         assert_eq!(number(&enc(-2, 0)), "-2");
         assert_eq!(number(&enc(0, 5)), "0");
+
+        // The PeriodicPayment of two devnet loans, as their bytes hold it
+        // and as xrpld prints it: all 19 digits. The small mantissa range
+        // gave 333333.6250635711 and 1250.019818682824.
+        let field = hex::decode("2E4263A8C012F517FFFFFFF3").unwrap();
+        assert_eq!(number(&field), "333333.6250635711767");
+        assert_eq!(
+            number(&enc(1_250_019_818_682_824_872, -15)),
+            "1250.019818682824872"
+        );
+        // Whole numbers of 17 digits, the AssetsTotal and AssetsAvailable
+        // of a devnet vault: they came out as 5e16 and 49999999999999e3.
+        assert_eq!(number(&enc(50_000_000_000_000_007, 0)), "50000000000000007");
+        assert_eq!(number(&enc(49_999_999_999_999_007, 0)), "49999999999999007");
+
+        // One to nineteen digits, positive and negative.
+        let digits = "1234567891234567891";
+        for n in 1..=19 {
+            let m: i64 = digits[..n].parse().unwrap();
+            assert_eq!(number(&enc(m, 0)), &digits[..n]);
+            assert_eq!(number(&enc(-m, 0)), format!("-{}", &digits[..n]));
+            // The same digits after the decimal point.
+            assert_eq!(number(&enc(m, -(n as i32))), format!("0.{}", &digits[..n]));
+        }
+        assert_eq!(number(&enc(i64::MAX, -19)), "0.9223372036854775807");
+        assert_eq!(number(&enc(-i64::MAX, 0)), "-9223372036854775807");
+        // The one mantissa xrpld changes when it reads it.
+        assert_eq!(number(&enc(i64::MIN, 0)), "-9223372036854775807");
+
+        // Scientific notation: the exponent of the 19-digit mantissa is
+        // below -28 or above -8, and not 0. Trailing zeros go to the exponent.
+        assert_eq!(number(&enc(1, 17)), "1e17");
+        assert_eq!(number(&enc(1, 11)), "1e11");
+        assert_eq!(number(&enc(1, 10)), "10000000000");
+        assert_eq!(number(&enc(15, 10)), "15e10");
+        assert_eq!(number(&enc(15, 9)), "15000000000");
+        assert_eq!(number(&enc(-25, 20)), "-25e20");
+        assert_eq!(number(&enc(1, -10)), "0.0000000001");
+        assert_eq!(number(&enc(1, -11)), "1e-11");
+        assert_eq!(number(&enc(-1, -11)), "-1e-11");
+        assert_eq!(
+            number(&enc(1_234_567_891_234_567_891, -28)),
+            "0.0000000001234567891234567891"
+        );
+        assert_eq!(
+            number(&enc(1_234_567_891_234_567_891, -29)),
+            "1234567891234567891e-29"
+        );
+        assert_eq!(
+            number(&enc(1_234_567_891_234_567_891, -8)),
+            "12345678912.34567891"
+        );
+        assert_eq!(
+            number(&enc(1_234_567_891_234_567_891, -7)),
+            "1234567891234567891e-7"
+        );
+        assert_eq!(
+            number(&enc(1_234_567_891_234_567_891, 0)),
+            "1234567891234567891"
+        );
+        assert_eq!(
+            number(&enc(1_234_567_891_234_567_891, 1)),
+            "1234567891234567891e1"
+        );
+        assert_eq!(
+            number(&enc(1_000_000_000_000_000_000, 0)),
+            "1000000000000000000"
+        );
+        assert_eq!(number(&enc(1_000_000_000_000_000_000, 1)), "1e19");
+
+        // The ends of the exponent range: a value below the least exponent is
+        // zero, and the bytes may hold any i32.
+        assert_eq!(number(&enc(1_000_000_000_000_000_000, -32768)), "1e-32750");
+        assert_eq!(number(&enc(1, -32750)), "1e-32750");
+        assert_eq!(number(&enc(1, -32751)), "0");
+        assert_eq!(number(&enc(-7, i32::MIN)), "0");
+        assert_eq!(
+            number(&enc(1_000_000_000_000_000_000, 32768)),
+            "1000000000000000000e32768"
+        );
     }
 }
