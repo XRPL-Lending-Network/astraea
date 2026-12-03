@@ -544,25 +544,35 @@ impl Engine {
     /// Like `toExpandedJson` in Clio.
     /// `nft` adds synthetic NFT fields: Clio adds them in tx and account_tx,
     /// but not in ledger.
-    /// What `expand` does without ctid and synthetic NFT fields, on objects
-    /// written straight as text; the transaction has no `hash` yet. `None`
-    /// when the answer needs what only `expand` adds (a created issuance).
+    /// What `expand` does, without ctid, on objects written straight as
+    /// text; the transaction has no `hash` yet. Also the TransactionIndex.
+    /// `None` when the answer needs what only `expand` adds: a created
+    /// issuance's ID, or (with `nft`) the synthetic NFT fields.
+    #[allow(clippy::type_complexity)]
     fn expand_text<'a>(
         &self,
         tx: &'a [u8],
         meta: &'a [u8],
         seq: u32,
         api: u32,
-    ) -> Res<Option<(xrpl_json::TextObject<'a>, xrpl_json::TextObject<'a>)>> {
+        nft: bool,
+    ) -> Res<Option<(xrpl_json::TextObject<'a>, xrpl_json::TextObject<'a>, u32)>> {
         let mut t = xrpl_json::TextObject::decode(tx).map_err(internal)?;
         let mut m = xrpl_json::TextObject::decode(meta).map_err(internal)?;
         let tt = t.value("TransactionType").map_err(internal)?;
         let tt = tt.as_ref().and_then(Value::as_str).unwrap_or("");
         let success =
             m.value("TransactionResult").map_err(internal)?.as_ref() == Some(&json!("tesSUCCESS"));
-        if success && tt == "MPTokenIssuanceCreate" {
+        if success && (tt == "MPTokenIssuanceCreate" || (nft && tt.starts_with("NFToken"))) {
             return Ok(None);
         }
+        let index = m
+            .value("TransactionIndex")
+            .map_err(internal)?
+            .as_ref()
+            .and_then(Value::as_u64)
+            .and_then(|i| u32::try_from(i).ok())
+            .unwrap_or(0);
         let amount = t.value("Amount").map_err(internal)?;
         if success && matches!(tt, "Payment" | "CheckCash" | "AccountDelete") {
             let delivered = delivered_amount_of(
@@ -581,7 +591,7 @@ impl Engine {
                 t.remove("Amount");
             }
         }
-        Ok(Some((t, m)))
+        Ok(Some((t, m, index)))
     }
 
     pub(crate) fn expand(
@@ -832,7 +842,7 @@ impl Engine {
                 }
                 if !binary
                     && crate::rawjson::enabled()
-                    && let Some((mut t, m)) = self.expand_text(tx, meta, seq, api)?
+                    && let Some((mut t, m, _)) = self.expand_text(tx, meta, seq, api, false)?
                 {
                     // Written straight as text: the same JSON as below.
                     let meta_text = m.into_text().map_err(internal)?;
@@ -982,6 +992,38 @@ impl Engine {
             .get(pos as usize)
             .ok_or_else(|| internal("no transaction at this position".into()))?;
         let (_, h) = self.header(seq)?;
+        // With api_version 1 the transaction's fields are the result itself,
+        // which has to stay a map; only version 2 is written as text.
+        if api > 1
+            && !as_bool(p.get("binary"))
+            && crate::rawjson::enabled()
+            && let Some((mut t, meta_obj, index)) = self.expand_text(tx, meta, seq, api, true)?
+        {
+            // Written straight as text: the same JSON as below.
+            let hash = xrpl_json::hex_upper(&witness_core::shamap::tx_id(tx));
+            let ctid = self.ctid(seq, index);
+            let meta_text = crate::rawjson::raw(meta_obj.into_text().map_err(internal)?);
+            if let Some(c) = &ctid {
+                t.set("ctid", json!(c));
+            }
+            t.set("date", json!(h.close_time));
+            t.set("ledger_index", json!(seq));
+            let mut m = Map::new();
+            m.insert("hash".into(), json!(hash));
+            m.insert(
+                "tx_json".into(),
+                crate::rawjson::raw(t.into_text().map_err(internal)?),
+            );
+            m.insert("meta".into(), meta_text);
+            m.insert("validated".into(), json!(true));
+            m.insert("ledger_index".into(), json!(seq));
+            m.insert("ledger_hash".into(), json!(hex::encode_upper(h.hash())));
+            m.insert("close_time_iso".into(), json!(time_iso(h.close_time)));
+            if let Some(c) = ctid {
+                m.insert("ctid".into(), json!(c));
+            }
+            return Ok(m);
+        }
         let e = self.expand(tx, meta, seq, api, true, true)?;
         let ctid = self.ctid(seq, e.index);
         let hash = e.tx.get("hash").cloned().unwrap_or(Value::Null);
@@ -1265,6 +1307,38 @@ impl Engine {
                 obj.insert("tx_blob".into(), json!(xrpl_json::hex_upper(tx)));
                 obj.insert("validated".into(), json!(true));
                 obj.insert("ledger_index".into(), json!(t.at.ledger));
+                out.push(Value::Object(obj));
+                return Ok(());
+            }
+            if crate::rawjson::enabled()
+                && let Some((mut tj, m, index)) =
+                    self.expand_text(tx, meta, t.at.ledger, api, true)?
+            {
+                // Written straight as text: the same JSON as below.
+                let hash = xrpl_json::hex_upper(&witness_core::shamap::tx_id(tx));
+                if let Some(c) = self.ctid(t.at.ledger, index) {
+                    tj.set("ctid", json!(c));
+                }
+                tj.set("date", json!(h.close_time));
+                tj.set("ledger_index", json!(t.at.ledger));
+                if api < 2 {
+                    tj.set("hash", json!(hash));
+                    tj.set("inLedger", json!(t.at.ledger));
+                } else {
+                    obj.insert("ledger_index".into(), json!(t.at.ledger));
+                    obj.insert("hash".into(), json!(hash));
+                    obj.insert("ledger_hash".into(), json!(hex::encode_upper(h.hash())));
+                    obj.insert("close_time_iso".into(), json!(time_iso(h.close_time)));
+                }
+                obj.insert(
+                    "meta".into(),
+                    crate::rawjson::raw(m.into_text().map_err(internal)?),
+                );
+                obj.insert(
+                    if api < 2 { "tx" } else { "tx_json" }.into(),
+                    crate::rawjson::raw(tj.into_text().map_err(internal)?),
+                );
+                obj.insert("validated".into(), json!(true));
                 out.push(Value::Object(obj));
                 return Ok(());
             }
