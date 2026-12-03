@@ -380,7 +380,7 @@ fn status_of(result: &Result<Reply, RpcError>) -> String {
 /// Compact JSON text. `Value::to_string` goes through `fmt::Display` and
 /// writes in small pieces; this writes straight into one buffer.
 fn to_text(v: &Value) -> String {
-    serde_json::to_string(v).unwrap_or_default()
+    crate::rawjson::to_string(v)
 }
 
 fn warnings() -> Value {
@@ -549,7 +549,9 @@ async fn call_own(
             crate::limits::start(REQUEST_LIMIT)
         };
         let t = Instant::now();
-        let r = engine.handle(&method, &params);
+        // The answer goes to a client as text, so handlers may write parts
+        // of it as text directly (see `rawjson`).
+        let r = crate::rawjson::with(|| engine.handle(&method, &params));
         guard.worked(client, t.elapsed());
         r
     })

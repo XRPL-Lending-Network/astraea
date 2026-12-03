@@ -80,10 +80,23 @@ fn delivered_amount(
     network_id: u32,
     seq: u32,
 ) -> Value {
+    delivered_amount_of(
+        meta.get("DeliveredAmount").cloned(),
+        tx.get("Amount").cloned(),
+        network_id,
+        seq,
+    )
+}
+
+fn delivered_amount_of(
+    delivered: Option<Value>,
+    amount: Option<Value>,
+    network_id: u32,
+    seq: u32,
+) -> Value {
     let amount_is_delivered = network_id != 0 || seq >= FIRST_LEDGER_WITH_DELIVERED_AMOUNT;
-    meta.get("DeliveredAmount")
-        .or_else(|| tx.get("Amount").filter(|_| amount_is_delivered))
-        .cloned()
+    delivered
+        .or_else(|| amount.filter(|_| amount_is_delivered))
         .unwrap_or_else(|| json!("unavailable"))
 }
 
@@ -531,6 +544,46 @@ impl Engine {
     /// Like `toExpandedJson` in Clio.
     /// `nft` adds synthetic NFT fields: Clio adds them in tx and account_tx,
     /// but not in ledger.
+    /// What `expand` does without ctid and synthetic NFT fields, on objects
+    /// written straight as text; the transaction has no `hash` yet. `None`
+    /// when the answer needs what only `expand` adds (a created issuance).
+    fn expand_text<'a>(
+        &self,
+        tx: &'a [u8],
+        meta: &'a [u8],
+        seq: u32,
+        api: u32,
+    ) -> Res<Option<(xrpl_json::TextObject<'a>, xrpl_json::TextObject<'a>)>> {
+        let mut t = xrpl_json::TextObject::decode(tx).map_err(internal)?;
+        let mut m = xrpl_json::TextObject::decode(meta).map_err(internal)?;
+        let tt = t.value("TransactionType").map_err(internal)?;
+        let tt = tt.as_ref().and_then(Value::as_str).unwrap_or("");
+        let success =
+            m.value("TransactionResult").map_err(internal)?.as_ref() == Some(&json!("tesSUCCESS"));
+        if success && tt == "MPTokenIssuanceCreate" {
+            return Ok(None);
+        }
+        let amount = t.value("Amount").map_err(internal)?;
+        if success && matches!(tt, "Payment" | "CheckCash" | "AccountDelete") {
+            let delivered = delivered_amount_of(
+                m.value("DeliveredAmount").map_err(internal)?,
+                amount.clone(),
+                self.network_id,
+                seq,
+            );
+            m.set("delivered_amount", delivered);
+        }
+        if tt == "Payment"
+            && let Some(a) = amount
+        {
+            t.set("DeliverMax", a);
+            if api > 1 {
+                t.remove("Amount");
+            }
+        }
+        Ok(Some((t, m)))
+    }
+
     pub(crate) fn expand(
         &self,
         tx: &[u8],
@@ -775,6 +828,32 @@ impl Engine {
                 crate::limits::check_rpc()?;
                 if !as_bool(p.get("expand")) {
                     out.push(json!(hash));
+                    continue;
+                }
+                if !binary
+                    && crate::rawjson::enabled()
+                    && let Some((mut t, m)) = self.expand_text(tx, meta, seq, api)?
+                {
+                    // Written straight as text: the same JSON as below.
+                    let meta_text = m.into_text().map_err(internal)?;
+                    if api < 2 {
+                        t.set("hash", json!(hash));
+                        t.set("metaData", crate::rawjson::raw(meta_text));
+                        out.push(crate::rawjson::raw(t.into_text().map_err(internal)?));
+                    } else {
+                        let mut entry = Map::new();
+                        entry.insert("validated".into(), json!(true));
+                        entry.insert("ledger_index".into(), json!(seq));
+                        entry.insert("close_time_iso".into(), json!(time_iso(h.close_time)));
+                        entry.insert("ledger_hash".into(), json!(hex::encode_upper(h.hash())));
+                        entry.insert("hash".into(), json!(hash));
+                        entry.insert(
+                            "tx_json".into(),
+                            crate::rawjson::raw(t.into_text().map_err(internal)?),
+                        );
+                        entry.insert("meta".into(), crate::rawjson::raw(meta_text));
+                        out.push(Value::Object(entry));
+                    }
                     continue;
                 }
                 let e = self.expand(tx, meta, seq, api, false, false)?;

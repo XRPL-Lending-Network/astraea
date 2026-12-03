@@ -558,6 +558,167 @@ fn name(d: &Definitions, f: &Field<'_>) -> Result<String, String> {
         .ok_or_else(|| format!("unknown field {t}:{c}"))
 }
 
+/// The name of a field in the embedded definitions, borrowed from them.
+fn static_name(f: &Field<'_>) -> Result<&'static str, String> {
+    let d = definitions();
+    let (t, c) = (f.id.type_code, f.id.field_code);
+    let found = if t < QUICK_TYPES && c < 256 {
+        d.quick[usize::from(t) << 8 | usize::from(c)].as_deref()
+    } else {
+        d.fields.get(&(t, c)).map(String::as_str)
+    };
+    found.ok_or_else(|| format!("unknown field {t}:{c}"))
+}
+
+/// One member of an object written as text: a field of the binary object,
+/// or a value made by the caller (which may hold raw text, see `rawjson`).
+#[derive(Debug)]
+pub enum Put<'a> {
+    Field(Field<'a>),
+    Value(Value),
+}
+
+/// An STObject on its way to JSON text, without the `Value` tree `object`
+/// builds. The caller can read, add and remove top-level members first; the
+/// text is the one `object` plus those changes would serialize to, members
+/// in the same (sorted) order.
+#[derive(Debug)]
+pub struct TextObject<'a> {
+    members: Vec<(&'a str, Put<'a>)>,
+}
+
+impl<'a> TextObject<'a> {
+    pub fn decode(buf: &'a [u8]) -> Result<TextObject<'a>, String> {
+        let fields = stobject::fields(buf).map_err(|e| e.to_string())?;
+        let mut members = Vec::with_capacity(fields.len() + 4);
+        for f in fields {
+            members.push((static_name(&f)?, Put::Field(f)));
+        }
+        Ok(TextObject { members })
+    }
+
+    /// A member as a value, as `object` would give it.
+    pub fn value(&self, name: &str) -> Result<Option<Value>, String> {
+        // The last one wins, as with repeated inserts into a map.
+        match self.members.iter().rev().find(|(n, _)| *n == name) {
+            Some((_, Put::Field(f))) => field_value(definitions(), f).map(Some),
+            Some((_, Put::Value(v))) => Ok(Some(v.clone())),
+            None => Ok(None),
+        }
+    }
+
+    pub fn set(&mut self, name: &'a str, v: Value) {
+        self.remove(name);
+        self.members.push((name, Put::Value(v)));
+    }
+
+    pub fn remove(&mut self, name: &str) {
+        self.members.retain(|(n, _)| *n != name);
+    }
+
+    pub fn write(mut self, out: &mut Vec<u8>) -> Result<(), String> {
+        // Stable, so that of two members with one name the later one is
+        // last in its run and is the one kept.
+        self.members.sort_by(|a, b| a.0.cmp(b.0));
+        out.push(b'{');
+        let mut first = true;
+        let n = self.members.len();
+        for i in 0..n {
+            if i + 1 < n && self.members[i].0 == self.members[i + 1].0 {
+                continue;
+            }
+            if !first {
+                out.push(b',');
+            }
+            first = false;
+            let (name, put) = &self.members[i];
+            write_str(name, out);
+            out.push(b':');
+            match put {
+                Put::Field(f) => write_field(f, out)?,
+                Put::Value(v) => crate::rawjson::write(v, out),
+            }
+        }
+        out.push(b'}');
+        Ok(())
+    }
+
+    pub fn into_text(self) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(1024);
+        self.write(&mut out)?;
+        Ok(out)
+    }
+}
+
+fn write_str(s: &str, out: &mut Vec<u8>) {
+    let _ = serde_json::to_writer(&mut *out, s);
+}
+
+fn write_hex(v: &[u8], out: &mut Vec<u8>) {
+    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
+    out.push(b'"');
+    for &x in v {
+        out.push(DIGITS[usize::from(x >> 4)]);
+        out.push(DIGITS[usize::from(x & 0x0F)]);
+    }
+    out.push(b'"');
+}
+
+fn write_u64(n: u64, out: &mut Vec<u8>) {
+    use std::io::Write as _;
+    let _ = write!(out, "{n}");
+}
+
+/// A field's value as text, the same text `field_value` would serialize to.
+/// The common kinds are written directly; the rest go through a value.
+fn write_field(f: &Field<'_>, out: &mut Vec<u8>) -> Result<(), String> {
+    let d = definitions();
+    let v = f.value;
+    let id = f.id;
+    match id.type_code {
+        types::OBJECT => TextObject::decode(v)?.write(out)?,
+        types::ARRAY => {
+            out.push(b'[');
+            for (i, item) in stobject::items(v)
+                .map_err(|e| e.to_string())?
+                .iter()
+                .enumerate()
+            {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.push(b'{');
+                write_str(static_name(item)?, out);
+                out.push(b':');
+                TextObject::decode(item.value)?.write(out)?;
+                out.push(b'}');
+            }
+            out.push(b']');
+        }
+        types::HASH128
+        | types::HASH160
+        | types::HASH192
+        | types::HASH256
+        | types::UINT384
+        | types::UINT512
+        | types::UINT96
+        | types::BLOB => write_hex(v, out),
+        types::ACCOUNT => {
+            out.push(b'"');
+            out.extend_from_slice(account(v).as_bytes());
+            out.push(b'"');
+        }
+        types::UINT32 if Some((id.type_code, id.field_code)) != d.permission_value => {
+            let n = u32::from_be_bytes(v[..4].try_into().map_err(|_| "short UInt32")?);
+            write_u64(u64::from(n), out);
+        }
+        _ => {
+            let _ = serde_json::to_writer(&mut *out, &field_value(d, f)?);
+        }
+    }
+    Ok(())
+}
+
 /// A whole STObject as JSON.
 pub fn object(d: &Definitions, buf: &[u8]) -> Result<Value, String> {
     let mut m = Map::new();
@@ -689,6 +850,43 @@ mod tests {
             issue(&v),
             json!({"mpt_issuance_id": "000210D6934C43A14646B54DF3F161456697284B593CBBA4"})
         );
+    }
+
+    #[test]
+    fn text_objects_write_what_object_serializes_to() {
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/batch-mainnet.json"),
+        )
+        .unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        let mut seen = 0;
+        for t in v["transactions"].as_array().unwrap() {
+            for k in ["tx_blob", "meta_blob"] {
+                let b = hex::decode(t[k].as_str().unwrap()).unwrap();
+                let text = TextObject::decode(&b).unwrap().into_text().unwrap();
+                let expected = serde_json::to_vec(&object(definitions(), &b).unwrap()).unwrap();
+                assert_eq!(
+                    String::from_utf8(text).unwrap(),
+                    String::from_utf8(expected).unwrap()
+                );
+                seen += 1;
+            }
+            // Changes land where a map would put them.
+            let b = hex::decode(t["tx_blob"].as_str().unwrap()).unwrap();
+            let mut o = TextObject::decode(&b).unwrap();
+            o.set("hash", json!("AB"));
+            o.set("Account", json!("changed"));
+            o.remove("Fee");
+            let Value::Object(mut m) = object(definitions(), &b).unwrap() else {
+                panic!()
+            };
+            m.insert("hash".into(), json!("AB"));
+            m.insert("Account".into(), json!("changed"));
+            m.remove("Fee");
+            assert_eq!(o.into_text().unwrap(), serde_json::to_vec(&m).unwrap());
+        }
+        assert!(seen >= 10);
     }
 
     #[test]

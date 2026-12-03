@@ -59,6 +59,7 @@ pub mod nft;
 pub mod nftindex;
 pub mod owned;
 pub mod proof;
+pub mod rawjson;
 mod selector;
 pub mod server;
 pub mod source;
