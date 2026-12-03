@@ -889,6 +889,27 @@ mod tests {
         assert!(seen >= 10);
     }
 
+    /// The same comparison over a file of `tx_blob meta_blob` lines in hex,
+    /// one transaction per line, named by ASTRAEA_TEXT_SAMPLE.
+    #[test]
+    #[ignore = "needs a sample file"]
+    fn text_objects_match_object_on_a_sample() {
+        let path = std::env::var("ASTRAEA_TEXT_SAMPLE").unwrap();
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut n = 0;
+        for line in text.lines() {
+            for blob in line.split_whitespace() {
+                let b = hex::decode(blob).unwrap();
+                let fast = TextObject::decode(&b).unwrap().into_text().unwrap();
+                let slow = serde_json::to_vec(&object(definitions(), &b).unwrap()).unwrap();
+                assert_eq!(fast, slow, "{blob}");
+                n += 1;
+            }
+        }
+        assert!(n > 0);
+        eprintln!("{n} objects match");
+    }
+
     #[test]
     fn remembered_accounts_and_table_hex_match_the_plain_ones() {
         for i in 0..5000u32 {
