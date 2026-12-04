@@ -468,7 +468,8 @@ pub(crate) fn entry_key(p: &Map<String, Value>) -> Res<EntryKey> {
         let auth = account_field(o, "authorize", malformed_address)?;
         return Ok((keylet(b'E', &[&a, &auth]), Some("Delegate")));
     }
-    Err(invalid_params("No ledger_entry params provided."))
+    // Clio's answer when no selector is given (or only unknown ones).
+    Err(rpc_err("unknownOption", 5005, "Unknown option."))
 }
 
 #[cfg(test)]
@@ -668,6 +669,7 @@ mod tests {
             "malformedRequest"
         );
         assert_eq!(error(json!({"mpt_issuance": "00"})), "malformedRequest");
-        assert_eq!(error(json!({"binary": true})), "invalidParams");
+        // No selector at all: Clio says it does not know the option.
+        assert_eq!(error(json!({"binary": true})), "unknownOption");
     }
 }

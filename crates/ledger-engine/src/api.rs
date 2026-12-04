@@ -217,8 +217,9 @@ pub(crate) fn keylet(space: u8, parts: &[&[u8]]) -> [u8; 32] {
 pub(crate) fn api_version(p: &Map<String, Value>) -> Res<u32> {
     match p.get("api_version") {
         None | Some(Value::Null) => Ok(2),
-        Some(v) => match as_u32(v) {
-            Some(a @ 1..=2) => Ok(a),
+        // An integer only: Clio and xrpld refuse "1" as a string.
+        Some(v) => match v.as_u64() {
+            Some(a @ 1..=2) => Ok(a as u32),
             _ => Err(rpc_err(
                 "invalid_API_version",
                 6000,
@@ -302,6 +303,16 @@ pub(crate) fn as_bool(v: Option<&Value>) -> bool {
         Some(Value::Bool(b)) => *b,
         Some(Value::Number(n)) => n.as_i64().is_some_and(|n| n != 0),
         _ => false,
+    }
+}
+
+/// A flag Clio takes only as a JSON boolean: anything else, `null` and
+/// numbers included, is `invalidParams`. Absent means false.
+pub(crate) fn strict_bool(p: &Map<String, Value>, field: &str) -> Res<bool> {
+    match p.get(field) {
+        None => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(invalid_params("Invalid parameters.")),
     }
 }
 
@@ -814,11 +825,26 @@ impl Engine {
                 Some(_) => return Err(invalid_params("Invalid parameters.")),
             }
         }
-        let seq = self.resolve(p)?;
+        // Clio takes these flags only as booleans.
+        let transactions = strict_bool(p, "transactions")?;
+        let expand = strict_bool(p, "expand")?;
+        let binary = strict_bool(p, "binary")?;
+        let owner_funds = strict_bool(p, "owner_funds")?;
+        let diff = strict_bool(p, "diff")?;
+        strict_bool(p, "queue")?;
+        // Owner funds are read from the state of the ledger, so the ledger
+        // must have state here, as for the state methods.
+        let seq = if owner_funds && transactions && expand {
+            self.resolve_old_state(p)?
+        } else {
+            self.resolve(p)?
+        };
         let (raw, h) = self.header(seq)?;
-        let binary = as_bool(p.get("binary"));
         let mut header = self.header_json(&raw, &h, binary, api);
-        if as_bool(p.get("transactions")) {
+        if diff {
+            header.insert("diff".into(), self.ledger_diff(seq, binary)?);
+        }
+        if transactions {
             let l = self.ledger(seq)?;
             // Clio returns a ledger's transactions in hash order.
             let mut txs: Vec<(String, &[u8], &[u8])> = l
@@ -836,7 +862,7 @@ impl Engine {
             let mut out = Vec::with_capacity(txs.len());
             for (hash, tx, meta) in txs {
                 crate::limits::check_rpc()?;
-                if !as_bool(p.get("expand")) {
+                if !expand {
                     out.push(json!(hash));
                     continue;
                 }
@@ -845,8 +871,16 @@ impl Engine {
                     && let Some((mut t, m, _)) = self.expand_text(tx, meta, seq, api, false)?
                 {
                     // Written straight as text: the same JSON as below.
+                    let funds = if owner_funds {
+                        self.offer_funds(tx, seq)?
+                    } else {
+                        None
+                    };
                     let meta_text = m.into_text().map_err(internal)?;
                     if api < 2 {
+                        if let Some(f) = funds {
+                            t.set("owner_funds", json!(f));
+                        }
                         t.set("hash", json!(hash));
                         t.set("metaData", crate::rawjson::raw(meta_text));
                         out.push(crate::rawjson::raw(t.into_text().map_err(internal)?));
@@ -862,11 +896,19 @@ impl Engine {
                             crate::rawjson::raw(t.into_text().map_err(internal)?),
                         );
                         entry.insert("meta".into(), crate::rawjson::raw(meta_text));
+                        if let Some(f) = funds {
+                            entry.insert("owner_funds".into(), json!(f));
+                        }
                         out.push(Value::Object(entry));
                     }
                     continue;
                 }
                 let e = self.expand(tx, meta, seq, api, false, false)?;
+                let funds = if owner_funds && !binary {
+                    self.offer_funds(tx, seq)?
+                } else {
+                    None
+                };
                 let mut entry = Map::new();
                 if api < 2 {
                     if binary {
@@ -875,6 +917,9 @@ impl Engine {
                     } else {
                         entry = e.tx;
                         entry.insert("metaData".into(), Value::Object(e.meta));
+                        if let Some(f) = funds {
+                            entry.insert("owner_funds".into(), json!(f));
+                        }
                     }
                 } else if binary {
                     entry.insert("meta_blob".into(), json!(xrpl_json::hex_upper(meta)));
@@ -890,6 +935,9 @@ impl Engine {
                     entry.insert("hash".into(), json!(hash));
                     entry.insert("tx_json".into(), Value::Object(t));
                     entry.insert("meta".into(), Value::Object(e.meta));
+                    if let Some(f) = funds {
+                        entry.insert("owner_funds".into(), json!(f));
+                    }
                 }
                 out.push(Value::Object(entry));
             }
@@ -901,6 +949,60 @@ impl Engine {
         m.insert("validated".into(), json!(true));
         m.insert("ledger".into(), Value::Object(header));
         Ok(m)
+    }
+
+    /// `diff` of `ledger`, as in Clio: every object the ledger changed, by
+    /// key, with the object after the change (JSON, or hex with `binary`)
+    /// and an empty string for one it deleted.
+    fn ledger_diff(&self, seq: u32, binary: bool) -> Res<Value> {
+        let no_state = |e: String| {
+            if e.contains("before the snapshot") {
+                lgr_not_found()
+            } else {
+                internal(e)
+            }
+        };
+        let ledger = match self.state.pending_ledger(seq).map_err(internal)? {
+            Some(b) => Ledger::decode(&b).map_err(internal)?,
+            None => {
+                let b = self
+                    .blocks
+                    .get(seq)
+                    .map_err(no_state)?
+                    .ok_or_else(lgr_not_found)?;
+                Ledger::decode(&b).map_err(internal)?
+            }
+        };
+        let mut changes = ledger.changes;
+        changes.sort_by_key(|a| a.key);
+        let mut out = Vec::with_capacity(changes.len());
+        for c in changes {
+            crate::limits::check_rpc()?;
+            let object = if c.data.is_empty() {
+                json!("")
+            } else if binary {
+                json!(xrpl_json::hex_upper(&c.data))
+            } else {
+                let mut node = xrpl_json::ledger_entry(&c.key, &c.data).map_err(internal)?;
+                gravatar(&mut node);
+                Value::Object(node)
+            };
+            out.push(json!({"object_id": hex::encode_upper(c.key), "object": object}));
+        }
+        Ok(Value::Array(out))
+    }
+
+    /// `owner_funds` of an OfferCreate in `ledger` with `owner_funds`, as Clio
+    /// adds it there and to the transaction streams (`subs`); None for any
+    /// other transaction.
+    fn offer_funds(&self, tx: &[u8], seq: u32) -> Res<Option<String>> {
+        let Ok(Value::Object(t)) = xrpl_json::object(definitions(), tx) else {
+            return Ok(None);
+        };
+        if t.get("TransactionType").and_then(Value::as_str) != Some("OfferCreate") {
+            return Ok(None);
+        }
+        self.owner_funds(seq, &t)
     }
 
     fn book_changes(&self, p: &Map<String, Value>) -> Res<Map<String, Value>> {
@@ -1428,6 +1530,8 @@ impl Engine {
     }
 
     fn ledger_entry(&self, p: &Map<String, Value>) -> Res<Map<String, Value>> {
+        let binary = strict_bool(p, "binary")?;
+        let include_deleted = strict_bool(p, "include_deleted")?;
         let (key, expected) = crate::selector::entry_key(p)?;
         let seq = self.resolve_old_state(p)?;
         let (_, h) = self.header(seq)?;
@@ -1442,7 +1546,7 @@ impl Engine {
         };
         let (data, deleted) = match version {
             Some((_, v)) if !v.is_empty() => (v, None),
-            Some((at, _)) if as_bool(p.get("include_deleted")) && before_readable => {
+            Some((at, _)) if include_deleted && before_readable => {
                 let v = self
                     .state
                     .get(&key, at - 1)
@@ -1470,7 +1574,7 @@ impl Engine {
         if let Some(at) = deleted {
             m.insert("deleted_ledger_index".into(), json!(at));
         }
-        if as_bool(p.get("binary")) {
+        if binary {
             m.insert("node_binary".into(), json!(hex::encode_upper(&data)));
         } else {
             m.insert("node".into(), Value::Object(node));

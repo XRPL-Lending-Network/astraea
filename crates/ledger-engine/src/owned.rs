@@ -14,8 +14,8 @@
 use serde_json::{Map, Value, json};
 
 use crate::api::{
-    Engine, Res, RpcError, account_id, as_bool, gravatar, hash256, internal, invalid_params,
-    keylet, rpc_err,
+    Engine, Res, RpcError, account_id, gravatar, hash256, internal, invalid_params, keylet,
+    rpc_err, strict_bool,
 };
 use crate::xrpl_json::{self, iou_text};
 
@@ -458,8 +458,8 @@ impl Engine {
         let limit = owned_limit(p)?;
         let only = type_filter(p, true)?;
         let cursor = parse_cursor(p)?;
+        let blockers = strict_bool(p, "deletion_blockers_only")?;
         let (account, seq, hash) = self.owner_at(p, true)?;
-        let blockers = as_bool(p.get("deletion_blockers_only"));
         let keep = |t: &str| -> bool {
             if blockers {
                 kind_of(t).is_some_and(|(_, k)| k == Kind::Blocker) && only.is_none_or(|o| o == t)
@@ -501,8 +501,8 @@ impl Engine {
             .get("peer")
             .map(|v| account_id(v).map_err(spelled_out))
             .transpose()?;
+        let ignore_default = strict_bool(p, "ignore_default").map_err(spelled_out)?;
         let (account, seq, hash) = self.owner_at(p, true).map_err(spelled_out)?;
-        let ignore_default = as_bool(p.get("ignore_default"));
         let mut lines = Vec::new();
         let marker = self.owned(&account, seq, limit, cursor, false, &mut |k, d| {
             let node = xrpl_json::ledger_entry(k, d).map_err(internal)?;
@@ -680,7 +680,7 @@ impl Engine {
                     .ok_or_else(|| invalid_params("Invalid parameters."))?,
             ),
         };
-        if as_bool(p.get("out_of_order")) {
+        if strict_bool(p, "out_of_order")? {
             return Err(rpc_err(
                 "notSupported",
                 75,

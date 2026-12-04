@@ -440,7 +440,7 @@ impl Engine {
 
     /// owner_funds for OfferCreate, as in Clio: how much TakerGets the owner can
     /// fund as of this ledger. The field is absent for the TakerGets issuer and for MPT.
-    fn owner_funds(&self, seq: u32, t: &Map<String, Value>) -> Res<Option<String>> {
+    pub(crate) fn owner_funds(&self, seq: u32, t: &Map<String, Value>) -> Res<Option<String>> {
         let Some(acc) = t.get("Account").and_then(|a| account_id(a).ok()) else {
             return Ok(None);
         };
