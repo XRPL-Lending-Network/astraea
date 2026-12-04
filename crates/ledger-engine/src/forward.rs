@@ -92,13 +92,35 @@ pub fn node_method(method: &str) -> bool {
 /// them from strangers, but it may take us for an admin.
 const LEDGER_DUMP: [&str; 2] = ["full", "accounts"];
 
-/// The params a node gets: the client's, without those of `LEDGER_DUMP`.
+/// The range a node keeps `limit` in for a client that is not its admin
+/// (rippled's `Tuning.h`, which Clio follows). A node may take us for an
+/// admin and then takes any limit, so a forwarded request is held to it here.
+fn limit_range(method: &str, params: &Map<String, Value>) -> Option<(u64, u64)> {
+    Some(match method {
+        "account_channels" | "account_lines" | "account_objects" | "account_offers" => (10, 400),
+        "account_nfts" => (20, 400),
+        "book_offers" => (0, 100),
+        "nft_buy_offers" | "nft_sell_offers" => (50, 500),
+        "noripple_check" => (10, 400),
+        "ledger_data" if params.get("binary") == Some(&Value::Bool(true)) => (1, 2048),
+        "ledger_data" => (1, 256),
+        _ => return None,
+    })
+}
+
+/// The params a node gets: the client's, without those of `LEDGER_DUMP`, and
+/// with an unsigned integer `limit` brought into `limit_range`. Any other
+/// limit goes as it is: the node refuses it as it would refuse anyone.
 fn node_params(method: &str, params: &Map<String, Value>) -> Map<String, Value> {
     let mut p = params.clone();
     if method == "ledger" {
         for k in LEDGER_DUMP {
             p.remove(k);
         }
+    }
+    let limit = p.get("limit").and_then(Value::as_u64);
+    if let (Some((lo, hi)), Some(n)) = (limit_range(method, params), limit) {
+        p.insert("limit".into(), Value::from(n.clamp(lo, hi)));
     }
     p
 }
@@ -800,6 +822,39 @@ mod tests {
         for m in ["stop", "account_tx", "server_info", ""] {
             assert!(!node_method(m), "{m}");
         }
+    }
+
+    #[test]
+    fn a_node_gets_a_limit_it_would_give_a_stranger() {
+        let limit = |method: &str, p: Value| {
+            node_params(method, p.as_object().unwrap())
+                .get("limit")
+                .cloned()
+        };
+        let big = json!({"ledger_index": "current", "limit": 1_000_000});
+        assert_eq!(limit("account_objects", big.clone()), Some(json!(400)));
+        assert_eq!(limit("book_offers", big.clone()), Some(json!(100)));
+        assert_eq!(limit("nft_buy_offers", big.clone()), Some(json!(500)));
+        assert_eq!(limit("ledger_data", big.clone()), Some(json!(256)));
+        let bin = json!({"ledger_index": "current", "binary": true, "limit": 1_000_000});
+        assert_eq!(limit("ledger_data", bin), Some(json!(2048)));
+        assert_eq!(limit("account_lines", json!({"limit": 1})), Some(json!(10)));
+        assert_eq!(
+            limit("account_lines", json!({"limit": 50})),
+            Some(json!(50))
+        );
+        // What the node would refuse goes as it is; no limit stays no limit.
+        assert_eq!(
+            limit("account_lines", json!({"limit": -5})),
+            Some(json!(-5))
+        );
+        assert_eq!(
+            limit("account_lines", json!({"limit": "9"})),
+            Some(json!("9"))
+        );
+        assert_eq!(limit("account_lines", json!({})), None);
+        // Methods without a page keep the limit they were given.
+        assert_eq!(limit("ledger_entry", big), Some(json!(1_000_000)));
     }
 
     /// A node that answers at once and counts the requests it got.

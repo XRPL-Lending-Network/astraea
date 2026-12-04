@@ -202,6 +202,51 @@ fn commit(sink: &mut Sink, ledger: &Ledger, metrics: &Shared) -> Result<(), Stri
 /// The ledger with the EnableAmendment of NonFungibleTokensV1_1 on mainnet
 /// (2022-10-31): no NFT transaction can be older.
 const MAINNET_FIRST_NFT_LEDGER: u32 = 75_443_457;
+
+/// How long the node may keep saying the next ledger is not validated yet
+/// (one answer a second) before it counts as missing.
+const UNVALIDATED_WAITS: u32 = 30;
+
+/// What the loader does after the node failed to give it the next ledger.
+#[derive(Debug, PartialEq, Eq)]
+enum Retry {
+    /// The node is still validating it: the loader asked a moment after the
+    /// tip moved. Asked again soon and not counted as missing.
+    NotYetValidated,
+    /// The node does not have it, or has kept it unvalidated for long: it may
+    /// have left the node's history, and only a new snapshot gets past that.
+    Missing,
+    /// Anything else, such as a dropped connection.
+    Other,
+}
+
+impl Retry {
+    /// Classifies the error `e`; `unvalidated` counts the answers in a row
+    /// that the ledger is not validated yet.
+    fn after(e: &str, unvalidated: &mut u32) -> Retry {
+        if e.contains("not validated") {
+            *unvalidated += 1;
+            if *unvalidated <= UNVALIDATED_WAITS {
+                return Retry::NotYetValidated;
+            }
+            return Retry::Missing;
+        }
+        *unvalidated = 0;
+        if e.contains("NotFound") || e.contains("not found") {
+            Retry::Missing
+        } else {
+            Retry::Other
+        }
+    }
+
+    fn pause(&self) -> Duration {
+        Duration::from_secs(match self {
+            Retry::NotYetValidated => 1,
+            Retry::Missing => 30,
+            Retry::Other => 2,
+        })
+    }
+}
 /// Ledgers per NFT backfill batch, and the cold block cache of its reader.
 const NFT_BACKFILL_CHUNK: u32 = 1024;
 const NFT_BACKFILL_THREADS: usize = 8;
@@ -870,6 +915,8 @@ async fn run(args: Args) -> Result<(), String> {
     let mut shutdown = Box::pin(tokio::signal::ctrl_c());
     let mut stats_at = Instant::now();
     let mut written = 0u64;
+    // Answers in a row that the next ledger is not validated yet.
+    let mut unvalidated = 0u32;
     // A stop is taken while waiting on the node or between retries, never in
     // the middle of writing a ledger.
     'run: loop {
@@ -904,21 +951,25 @@ async fn run(args: Args) -> Result<(), String> {
             let ledger = match fetched {
                 Ok(l) => l,
                 Err(e) => {
-                    let missing = e.contains("NotFound") || e.contains("not found");
+                    let retry = Retry::after(&e, &mut unvalidated);
                     {
                         let mut m = lock(&metrics);
                         m.source_errors += 1;
-                        m.missing_retries += u64::from(missing);
+                        m.missing_retries += u64::from(retry == Retry::Missing);
                     }
-                    warn!("ledger {next}: {e}; retrying");
-                    let pause = Duration::from_secs(if missing { 30 } else { 2 });
+                    if retry == Retry::NotYetValidated {
+                        info!("ledger {next}: {e}; asking again");
+                    } else {
+                        warn!("ledger {next}: {e}; retrying");
+                    }
                     tokio::select! {
-                        _ = tokio::time::sleep(pause) => {}
+                        _ = tokio::time::sleep(retry.pause()) => {}
                         _ = &mut shutdown => break 'run,
                     }
                     continue;
                 }
             };
+            unvalidated = 0;
             commit(&mut sink, &ledger, &metrics)?;
             try_confirm(&sink, &confirmer, &metrics)?;
             written += 1;
@@ -939,4 +990,38 @@ async fn run(args: Args) -> Result<(), String> {
     }
     info!("stopped, last applied {}", sink.last);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What xrpld 3.4.1 answered on mainnet for a ledger asked 8 s after it closed.
+    const NOT_YET: &str = "GetLedger: Some requested entity was not found ledger not validated";
+
+    #[test]
+    fn a_ledger_the_node_is_still_validating_is_not_missing() {
+        let mut n = 0;
+        for _ in 0..UNVALIDATED_WAITS {
+            assert_eq!(Retry::after(NOT_YET, &mut n), Retry::NotYetValidated);
+        }
+        assert_eq!(Retry::NotYetValidated.pause(), Duration::from_secs(1));
+        // Kept unvalidated for long, it counts as missing.
+        assert_eq!(Retry::after(NOT_YET, &mut n), Retry::Missing);
+        // Our own check of the answer's flag reads the same way.
+        let mut n = 0;
+        let ours = "ledger 5 is not validated on the node";
+        assert_eq!(Retry::after(ours, &mut n), Retry::NotYetValidated);
+    }
+
+    #[test]
+    fn other_errors_keep_their_meaning_and_reset_the_wait() {
+        let mut n = 7;
+        let gone = "GetLedger: Some requested entity was not found ledger not found";
+        assert_eq!(Retry::after(gone, &mut n), Retry::Missing);
+        assert_eq!(n, 0);
+        assert_eq!(Retry::Missing.pause(), Duration::from_secs(30));
+        assert_eq!(Retry::after("transport error", &mut n), Retry::Other);
+        assert_eq!(Retry::Other.pause(), Duration::from_secs(2));
+    }
 }

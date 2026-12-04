@@ -23,6 +23,7 @@ The public door:
 - An IPv6 client is limited by its /64, not by each address in it.
 - `account_tx` with a range bound no longer gets `Cache-Control: immutable`: with `api_version: 1` the range wins over the ledger given beside it and runs to the moving tip.
 - Forwarding to the node stops for all clients only when no node can be reached, not when one request got no usable answer; `full` and `accounts` are not passed on with a forwarded `ledger`; the forward cache drops expired entries and skips very long keys.
+- A forwarded request carries a `limit` the node would allow a client that is not its admin (`account_lines`, `account_objects` and the like up to 400, `book_offers` 100, NFT offers 500, `ledger_data` 256 in JSON and 2048 in binary). A node that takes Astraea for its admin accepts any limit, so a client asking about the current ledger could have it page through as much as it liked.
 - Catching up after a confirmation lag waits for subscriber queues to drain between ledgers instead of dropping subscribers that were keeping up.
 - The accounts one session subscribes to are capped on every listener.
 
@@ -32,6 +33,7 @@ The loader:
 - Validations from unknown keys have their own room per ledger and cannot use up the room of listed validators.
 - An evidence anchor is written only when the raw validations kept for it reach quorum, and raw validations are kept as long as the checked ones (4096 ledgers, about 50 MB). A loader more than 512 ledgers behind the stream used to write empty anchors, and proofs in that window answered `noEvidence`.
 - The validations stream reconnects quickly again after a session that stayed healthy for 5 minutes; after six disconnects every reconnect used to wait a minute.
+- A ledger the node is still validating is asked for again after a second and is not counted in `astraea_ingest_missing_retries_total`. The loader can ask for the newest ledger a moment before the node has validated it; that waited 30 seconds and looked like a ledger gone from the node's history. After 30 such answers in a row it counts as missing again.
 - The tree-history backfill tries again after a failure, as the NFT one does.
 - The NFT index of a store whose history starts late is seeded from its state. A backfill try that ran while the history was still empty left a mark below the first ledger of the history and waited for those ledgers forever (a devnet instance logged it every ten minutes); now such a try writes nothing, and a mark below the history is dropped.
 
