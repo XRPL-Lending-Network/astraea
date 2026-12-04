@@ -962,32 +962,41 @@ impl Engine {
                 internal(e)
             }
         };
-        let ledger = match self.state.pending_ledger(seq).map_err(internal)? {
-            Some(b) => Ledger::decode(&b).map_err(internal)?,
-            None => {
-                let b = self
-                    .blocks
-                    .get(seq)
-                    .map_err(no_state)?
-                    .ok_or_else(lgr_not_found)?;
-                Ledger::decode(&b).map_err(internal)?
-            }
+        let pairs = |l: Ledger| -> Vec<([u8; 32], Vec<u8>)> {
+            l.changes.into_iter().map(|c| (c.key, c.data)).collect()
         };
-        let mut changes = ledger.changes;
-        changes.sort_by_key(|a| a.key);
+        let mut changes = match self.state.pending_ledger(seq).map_err(internal)? {
+            Some(b) => pairs(Ledger::decode(&b).map_err(internal)?),
+            None => match self.blocks.get(seq) {
+                Ok(Some(b)) => pairs(Ledger::decode(&b).map_err(internal)?),
+                Ok(None) => return Err(lgr_not_found()),
+                // A cold segment whose source did not tell created from
+                // modified has the patches all the same, and `diff` needs
+                // no more than these.
+                Err(e) if e.contains("does not distinguish created from modified") => {
+                    self.blocks
+                        .cold_patches(seq)
+                        .map_err(internal)?
+                        .ok_or_else(lgr_not_found)?
+                        .1
+                }
+                Err(e) => return Err(no_state(e)),
+            },
+        };
+        changes.sort_by_key(|c| c.0);
         let mut out = Vec::with_capacity(changes.len());
-        for c in changes {
+        for (key, data) in changes {
             crate::limits::check_rpc()?;
-            let object = if c.data.is_empty() {
+            let object = if data.is_empty() {
                 json!("")
             } else if binary {
-                json!(xrpl_json::hex_upper(&c.data))
+                json!(xrpl_json::hex_upper(&data))
             } else {
-                let mut node = xrpl_json::ledger_entry(&c.key, &c.data).map_err(internal)?;
+                let mut node = xrpl_json::ledger_entry(&key, &data).map_err(internal)?;
                 gravatar(&mut node);
                 Value::Object(node)
             };
-            out.push(json!({"object_id": hex::encode_upper(c.key), "object": object}));
+            out.push(json!({"object_id": hex::encode_upper(key), "object": object}));
         }
         Ok(Value::Array(out))
     }

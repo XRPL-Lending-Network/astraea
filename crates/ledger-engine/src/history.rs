@@ -708,6 +708,13 @@ impl HistoryReader {
         self.cold.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    /// Header and state patches of a cold ledger (see `Cold::patches`):
+    /// what a ledger changed, without telling created from modified, which a
+    /// segment whose source did not record it cannot give in `get`.
+    pub fn cold_patches(&self, seq: u32) -> Res<Option<crate::cold::LedgerPatches>> {
+        self.cold().patches(seq)
+    }
+
     /// Cold segments: (first ledger, last ledger, manifest).
     pub fn cold_info(&self) -> Vec<(u32, u32, serde_json::Value)> {
         self.cold()

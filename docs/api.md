@@ -24,7 +24,7 @@ A successful `account_tx` covers only what `ledger_index_min` and `ledger_index_
 
 | Method | Notes |
 |---|---|
-| `ledger` | by `ledger_index` or `ledger_hash`, with `transactions`, `expand` and `binary` |
+| `ledger` | by `ledger_index` or `ledger_hash`, with `transactions`, `expand`, `binary`, `owner_funds` and `diff`, as in Clio. `diff` works over the full range. `owner_funds` reads the ledger's state, so on a ledger this server has no state for it answers `lgrNotFound`, as the state methods do |
 | `tx` | by hash or by `ctid`; `binary` supported |
 | `account_tx` | full range, both directions, markers; `limit` defaults to 200, at most 1000. `tx_type` and `mpt_issuance_id` filter as in Clio 2.8: after the page is read, so a page can hold fewer than `limit` transactions and still carry a marker |
 | `book_changes` | by `ledger_index` or `ledger_hash`, over the full range; volumes and rates match xrpld to the last digit |
