@@ -4,6 +4,15 @@
 
 A review of the whole code base after 0.6.1: answers that differed from Clio, what an anonymous client could cost the server, what a crash in the middle of a write could leave behind, and what the verifier accepted. Most items have a test; the ones that need a client hanging up mid-request or a stalled socket do not.
 
+New methods. Astraea now serves every public method Clio 2.8 serves; these thirteen used to answer `unknownCmd`:
+
+- `account_currencies`, `account_channels`, `deposit_authorized` (with `credentials`), `gateway_balances`, `noripple_check` and `transaction_entry`, at any ledger with state (`transaction_entry` over the full range);
+- `book_offers`, `amm_info` and `get_aggregate_price`, which compute amounts: funded offers, pool balances, price means, deviations and medians. They use a port of xrpld's `Number` and `STAmount` arithmetic as Clio 2.8 runs it (libxrpl 3.3.0: 19-digit mantissas, rounding to nearest). A test compared the port with xrpld 3.3.0's own `Number.cpp` on 1.2 million random additions, subtractions, products, quotients, square roots, roundings to an integer and to 16 digits, with no difference;
+- `ledger_index` (the last ledger closed before a date) and `random`, answered locally;
+- `ledger_closed` and `channel_verify`, forwarded to a node, as Clio does.
+
+The Clio check covers them. Against public Clio on devnet, 548 `book_offers` requests over all 274 books in a ledger, 36 of them with partly funded offers, gave the same answers, as did `amm_info` and `get_aggregate_price` on every AMM and oracle tried (9 and 41 requests in the full check run), and the other methods on 173 requests. Two `book_offers` error messages differ from public devnet Clio, which runs 2.9 and reworded them; they are the messages of Clio 2.8.0 on mainnet.
+
 Answers, compared with public Clio:
 
 - `delivered_amount` is `unavailable` for a payment without `DeliveredAmount` in a mainnet ledger before 4594095, as in rippled and Clio; Astraea gave the `Amount`. This touches `ledger`, `tx` and `account_tx` on ledgers of 2013 and early 2014. The Clio check found it on ledger 970010.

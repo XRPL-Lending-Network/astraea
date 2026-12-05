@@ -131,6 +131,8 @@ pub fn weight(method: &str, params: &Map<String, Value>) -> u64 {
         "proof_ledger" | "proof_tx" | "proof_entry" => 10,
         // These walk an account's whole owner directory, however large.
         "ledger_data" | "gateway_balances" | "account_currencies" | "noripple_check" => 5,
+        // Up to 100 offers, each with its owner's balance, or 200 oracles.
+        "book_offers" | "get_aggregate_price" => 2,
         "ledger" if flag("transactions") && flag("expand") => 5,
         "account_tx" | "nft_history" | "book_changes" | "nfts_by_issuer" => 2,
         // The work falls on a node, which doesn't limit us.

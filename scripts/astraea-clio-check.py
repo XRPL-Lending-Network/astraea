@@ -66,6 +66,9 @@ KNOWN = [
      "Clio 2.8 does not know amendments newer than its libxrpl",
      r"^(badFeature|40|Feature unknown or invalid\.|response|null)$"),
     ("feature", r"^\.error_message$", "each server names itself", r"through Clio\.$"),
+    ("book_offers", r"^\.error_message$",
+     "Clio 2.9 reworded these book_offers errors; Astraea keeps the messages of Clio 2.8",
+     r"^(Missing field 'taker_(gets|pays)\.currency'\.|No such market\.)$"),
 ]
 
 # account_objects type filters and the ledger entry types they select.
@@ -259,6 +262,20 @@ def build(rng, ours, groups, lo, hi, floor):
             cases.append(("tx", {"transaction": h, "binary": True, "api_version": 2}))
             if ctid:
                 cases.append(("tx", {"ctid": ctid, "api_version": 2}))
+            for api in (1, 2):
+                cases.append(("transaction_entry", {"tx_hash": h, "ledger_index": seq,
+                                                    "api_version": api}))
+            # Asked in another ledger, it is not found there.
+            cases.append(("transaction_entry", {"tx_hash": h, "ledger_index": max(lo, seq - 1)}))
+        # The last ledger closed at a ledger's close time, and a second before
+        # it. Dates past the common range (and no date at all) name each
+        # server's own tip, so they are not compared.
+        for seq, _ in f["ledger_hashes"][:4]:
+            iso = ours.call("ledger", {"ledger_index": seq}).get("ledger", {}).get("close_time_iso")
+            if iso:
+                cases.append(("ledger_index", {"date": iso}))
+                t = datetime.datetime.strptime(iso, "%Y-%m-%dT%H:%M:%SZ") - datetime.timedelta(seconds=1)
+                cases.append(("ledger_index", {"date": t.strftime("%Y-%m-%dT%H:%M:%SZ")}))
         types = sorted(by_type)
         for seq, a in pick(rng, f["accounts"], 12):
             base = {"account": a, "ledger_index_min": max(lo, seq - 50_000), "ledger_index_max": seq}
@@ -289,6 +306,16 @@ def build(rng, ours, groups, lo, hi, floor):
             cases.append(("account_mptoken_issuances", {"account": a, "ledger_index": s}))
             cases.append(("ledger_entry", {"account_root": a, "ledger_index": s}))
             cases.append(("ledger_entry", {"directory": {"owner": a}, "ledger_index": s}))
+            cases.append(("account_currencies", {"account": a, "ledger_index": s}))
+            cases.append(("gateway_balances", {"account": a, "ledger_index": s}))
+            cases.append(("account_channels", {"account": a, "ledger_index": s}))
+            for role in ("user", "gateway"):
+                cases.append(("noripple_check", {"account": a, "role": role, "ledger_index": s,
+                                                 "transactions": True, "limit": 20}))
+            peers = [x for _, x in f["accounts"] if x != a]
+            if peers:
+                cases.append(("deposit_authorized", {"source_account": rng.choice(peers),
+                                                     "destination_account": a, "ledger_index": s}))
         types = collections.Counter()
         for seq, idx, kind in pick(rng, f["objects"], 60):
             s = at(seq)
@@ -304,6 +331,76 @@ def build(rng, ours, groups, lo, hi, floor):
                                                       "type": OBJECT_TYPES[kind], "limit": 20}))
                 if kind == "Vault":
                     cases.append(("vault_info", {"vault_id": idx, "ledger_index": s}))
+                if kind == "PayChannel" and owner:
+                    cases.append(("account_channels", {"account": owner, "ledger_index": s,
+                                                       "destination_account": node.get("Destination"),
+                                                       "limit": 10}))
+                if kind in ("Escrow", "RippleState"):
+                    issuer = owner or node.get("HighLimit", {}).get("issuer")
+                    if issuer:
+                        cases.append(("gateway_balances", {"account": issuer, "ledger_index": s,
+                                                           "hotwallet": [GENESIS]}))
+                        cases.append(("account_currencies", {"account": issuer, "ledger_index": s}))
+                if kind == "DepositPreauth" and owner and node.get("Authorize"):
+                    cases.append(("deposit_authorized", {"source_account": node["Authorize"],
+                                                         "destination_account": owner,
+                                                         "ledger_index": s}))
+        # Books of offers seen, AMMs and price oracles: the methods that compute
+        # amounts (funded offers, pool balances, price statistics).
+        def issue(v):
+            if isinstance(v, str):
+                return {"currency": "XRP"}
+            return {"currency": v["currency"], "issuer": v["issuer"]}
+        by_kind = collections.defaultdict(list)
+        for seq, idx, kind in f["objects"]:
+            if kind in ("Offer", "AMM", "Oracle"):
+                by_kind[kind].append((seq, idx))
+        for seq, idx in pick(rng, by_kind["Offer"], 6):
+            s = at(seq)
+            node = ours.call("ledger_entry", {"index": idx, "ledger_index": s}).get("node")
+            if not node or "TakerPays" not in node or "TakerGets" not in node:
+                continue
+            if isinstance(node["TakerPays"], dict) and "mpt_issuance_id" in node["TakerPays"]:
+                continue
+            if isinstance(node["TakerGets"], dict) and "mpt_issuance_id" in node["TakerGets"]:
+                continue
+            book = {"taker_pays": issue(node["TakerPays"]), "taker_gets": issue(node["TakerGets"])}
+            cases.append(("book_offers", dict(book, ledger_index=s)))
+            cases.append(("book_offers", dict(book, ledger_index=s, limit=5,
+                                              taker=node["Account"])))
+            cases.append(("book_offers", {"taker_pays": book["taker_gets"],
+                                          "taker_gets": book["taker_pays"], "ledger_index": s}))
+        oracles = []
+        for seq, idx in pick(rng, by_kind["AMM"], 4) + pick(rng, by_kind["Oracle"], 6):
+            s = at(seq)
+            node = ours.call("ledger_entry", {"index": idx, "ledger_index": s}).get("node")
+            if not node:
+                continue
+            if node.get("LedgerEntryType") == "Oracle":
+                oracles.append((s, node))
+                continue
+            a, b = issue(node["Asset"]), issue(node["Asset2"])
+            cases.append(("amm_info", {"amm_account": node["Account"], "ledger_index": s}))
+            cases.append(("amm_info", {"asset": b, "asset2": a, "ledger_index": s}))
+            holders = [v.get("VoteEntry", {}).get("Account") for v in node.get("VoteSlots", [])]
+            holders.append(node.get("AuctionSlot", {}).get("Account"))
+            for h in [x for x in holders if x][:2]:
+                cases.append(("amm_info", {"asset": a, "asset2": b, "account": h,
+                                           "ledger_index": s}))
+        for s, node in oracles:
+            for d in node.get("PriceDataSeries", [])[:2]:
+                d = d.get("PriceData", {})
+                pair = {"base_asset": d.get("BaseAsset"), "quote_asset": d.get("QuoteAsset")}
+                if None in pair.values():
+                    continue
+                mine = [{"account": node["Owner"], "oracle_document_id": node["OracleDocumentID"]}]
+                every = [{"account": n["Owner"], "oracle_document_id": n["OracleDocumentID"]}
+                         for _, n in oracles]
+                cases.append(("get_aggregate_price", dict(pair, oracles=mine, ledger_index=s)))
+                cases.append(("get_aggregate_price", dict(pair, oracles=every, ledger_index=s,
+                                                          trim=20)))
+                cases.append(("get_aggregate_price", dict(pair, oracles=every, ledger_index=s,
+                                                          trim=1, time_threshold=3600)))
         s = at(hi)
         cases.append(("feature", {"ledger_index": s}))
         for name in ("AMM", "fixBatchV1_2", "SingleAssetVault", "NonFungibleTokensV1"):
@@ -375,6 +472,65 @@ def build(rng, ours, groups, lo, hi, floor):
             ("mpt_holders", {"mpt_issuance_id": "00" * 24}),
             ("vault_info", {"vault_id": "00" * 32}),
             ("book_changes", {"ledger_index": hi + 100_000}),
+            ("transaction_entry", {"ledger_index": hi}),
+            ("transaction_entry", {"tx_hash": "zz", "ledger_index": hi}),
+            ("transaction_entry", {"tx_hash": "00" * 32, "ledger_index": hi}),
+            ("ledger_index", {"date": "1999-12-31T23:59:59Z"}),
+            ("ledger_index", {"date": "yesterday"}),
+            ("ledger_index", {"date": 5}),
+            ("book_offers", {"taker_gets": {"currency": "XRP"}, "ledger_index": hi}),
+            ("book_offers", {"taker_pays": {"currency": "XRP"}, "taker_gets": "XRP",
+                             "ledger_index": hi}),
+            ("book_offers", {"taker_pays": {"currency": "XRP"}, "taker_gets": {"currency": "US~"},
+                             "ledger_index": hi}),
+            ("book_offers", {"taker_pays": {"currency": "XRP"}, "taker_gets": {"issuer": GENESIS},
+                             "ledger_index": hi}),
+            ("book_offers", {"taker_pays": {"currency": "USD"}, "taker_gets": {"currency": "XRP"},
+                             "ledger_index": hi}),
+            ("book_offers", {"taker_pays": {"currency": "XRP", "issuer": GENESIS},
+                             "taker_gets": {"currency": "USD", "issuer": GENESIS}, "ledger_index": hi}),
+            ("book_offers", {"taker_pays": {"currency": "XRP"}, "taker_gets": {"currency": "XRP"},
+                             "ledger_index": hi}),
+            ("book_offers", {"taker_pays": {"currency": "XRP"}, "taker_gets": {"currency": "USD", "issuer": GENESIS},
+                             "taker": "rBad", "ledger_index": hi}),
+            ("book_offers", {"taker_pays": {"currency": "XRP"}, "taker_gets": {"currency": "USD", "issuer": GENESIS},
+                             "domain": "zz", "ledger_index": hi}),
+            ("book_offers", {"taker_pays": {"currency": "XRP"}, "taker_gets": {"currency": "USD", "issuer": GENESIS},
+                             "limit": 0, "ledger_index": hi}),
+            ("book_offers", {"taker_pays": {"currency": "XRP"}, "taker_gets": {"currency": "USD", "issuer": GENESIS},
+                             "ledger_index": hi}),
+            ("amm_info", {"ledger_index": hi}),
+            ("amm_info", {"asset": {"currency": "XRP"}, "ledger_index": hi}),
+            ("amm_info", {"asset": {"currency": "XRP"}, "asset2": {"currency": "USD", "issuer": GENESIS}, "amm_account": GENESIS,
+                          "ledger_index": hi}),
+            ("amm_info", {"asset": {"currency": "XRP"}, "asset2": 5, "ledger_index": hi}),
+            ("amm_info", {"asset": {"currency": "USD"}, "asset2": {"currency": "XRP"},
+                          "ledger_index": hi}),
+            ("amm_info", {"asset": {"currency": "XRP"}, "asset2": {"currency": "USD", "issuer": GENESIS}, "ledger_index": hi}),
+            ("amm_info", {"amm_account": GENESIS, "ledger_index": hi}),
+            ("amm_info", {"amm_account": "rBad", "ledger_index": hi}),
+            ("amm_info", {"asset": {"currency": "XRP"}, "asset2": {"currency": "USD", "issuer": GENESIS},
+                          "account": "rBad", "ledger_index": hi}),
+            ("get_aggregate_price", {"quote_asset": "USD", "oracles": [], "ledger_index": hi}),
+            ("get_aggregate_price", {"base_asset": "XRP", "quote_asset": "US~",
+                                     "oracles": [{"account": GENESIS, "oracle_document_id": 1}],
+                                     "ledger_index": hi}),
+            ("get_aggregate_price", {"base_asset": "XRP", "quote_asset": "USD", "oracles": [],
+                                     "ledger_index": hi}),
+            ("get_aggregate_price", {"base_asset": "XRP", "quote_asset": "USD",
+                                     "oracles": [{"account": GENESIS}], "ledger_index": hi}),
+            ("get_aggregate_price", {"base_asset": "XRP", "quote_asset": "USD",
+                                     "oracles": [{"account": "rBad", "oracle_document_id": 1}],
+                                     "ledger_index": hi}),
+            ("get_aggregate_price", {"base_asset": "XRP", "quote_asset": "USD",
+                                     "oracles": [{"account": GENESIS, "oracle_document_id": "x"}],
+                                     "ledger_index": hi}),
+            ("get_aggregate_price", {"base_asset": "XRP", "quote_asset": "USD",
+                                     "oracles": [{"account": GENESIS, "oracle_document_id": 1}],
+                                     "trim": 30, "ledger_index": hi}),
+            ("get_aggregate_price", {"base_asset": "XRP", "quote_asset": "USD",
+                                     "oracles": [{"account": GENESIS, "oracle_document_id": 1}],
+                                     "ledger_index": hi}),
         ]
         if floor is not None:
             s = hi
@@ -398,6 +554,32 @@ def build(rng, ours, groups, lo, hi, floor):
                 ("account_mptoken_issuances", {"account": "rBadAddress", "ledger_index": s}),
                 ("account_lines", {"account": "rBadAddress", "ledger_index": s}),
                 ("account_mptoken_issuances", {"account": UNFUNDED, "ledger_index": s}),
+                ("account_currencies", {"account": UNFUNDED, "ledger_index": s}),
+                ("account_currencies", {"ledger_index": s}),
+                ("account_currencies", {"account": 5, "ledger_index": s}),
+                ("gateway_balances", {"account": GENESIS, "hotwallet": 5, "ledger_index": s}),
+                ("gateway_balances", {"account": GENESIS, "hotwallet": ["rBad"], "ledger_index": s}),
+                ("gateway_balances", {"account": GENESIS, "hotwallet": ["rBad"], "ledger_index": s,
+                                      "api_version": 1}),
+                ("noripple_check", {"account": GENESIS, "ledger_index": s}),
+                ("noripple_check", {"account": GENESIS, "role": "admin", "ledger_index": s}),
+                ("noripple_check", {"account": GENESIS, "role": "user", "limit": 0,
+                                    "ledger_index": s}),
+                ("noripple_check", {"account": GENESIS, "role": "user", "transactions": "yes",
+                                    "ledger_index": s}),
+                ("account_channels", {"account": GENESIS, "marker": "zz", "ledger_index": s}),
+                ("account_channels", {"account": GENESIS, "destination_account": 5,
+                                      "ledger_index": s}),
+                ("deposit_authorized", {"source_account": UNFUNDED, "destination_account": GENESIS,
+                                        "ledger_index": s}),
+                ("deposit_authorized", {"source_account": GENESIS, "destination_account": UNFUNDED,
+                                        "ledger_index": s}),
+                ("deposit_authorized", {"source_account": GENESIS, "destination_account": GENESIS,
+                                        "credentials": [], "ledger_index": s}),
+                ("deposit_authorized", {"source_account": GENESIS, "destination_account": GENESIS,
+                                        "credentials": ["zz"], "ledger_index": s}),
+                ("deposit_authorized", {"source_account": GENESIS, "destination_account": GENESIS,
+                                        "credentials": ["AB" * 32], "ledger_index": s}),
             ]
     return cases, seqs
 

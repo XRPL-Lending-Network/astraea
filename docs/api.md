@@ -29,6 +29,7 @@ A successful `account_tx` covers only what `ledger_index_min` and `ledger_index_
 | `account_tx` | full range, both directions, markers; `limit` defaults to 200, at most 1000. `tx_type` and `mpt_issuance_id` filter as in Clio 2.8: after the page is read, so a page can hold fewer than `limit` transactions and still carry a marker |
 | `book_changes` | by `ledger_index` or `ledger_hash`, over the full range; volumes and rates match xrpld to the last digit |
 | `nft_history` | a token's transactions over the full range, as in Clio: `limit` 1 to 100 (default 50); going forward, the marker is the position right after the last transaction returned |
+| `transaction_entry` | a transaction by `tx_hash`, only from the ledger asked for, as in Clio: `transactionNotFound` when it is in another one |
 
 These work over the whole range, hot and cold. Paging with markers is continuous across the hot/cold boundary and between cold partitions.
 
@@ -48,8 +49,14 @@ These work over the whole range, hot and cold. Paging with markers is continuous
 | `nft_buy_offers`, `nft_sell_offers` | `limit` 50 to 500, default 250; the marker is the first offer of the next page |
 | `nft_info` | a token's owner, whether it is burned, and its URI at any ledger in the range |
 | `nfts_by_issuer` | an issuer's tokens by taxon and ID, each as of the ledger asked; `limit` 1 to 100 (default 50); a token minted after that ledger is left out but counts toward the page, as in Clio |
+| `account_currencies`, `gateway_balances`, `noripple_check` | as in Clio: from all of the account's trust lines, however many. Sums use xrpld's arithmetic; a sum too large for an issued amount becomes the largest one, as in Clio. `hotwallet` of `gateway_balances` takes addresses only, not public keys. `noripple_check` takes `limit` 1 to 500 (default 300) for its problems and transactions |
+| `account_channels` | as in Clio: channels the account opened, optionally only to `destination_account`; `limit` 10 to 400, default 200 |
+| `deposit_authorized` | as in Clio, `credentials` included: they must exist, be accepted, unexpired at the parent ledger's close time and belong to `source_account` |
+| `book_offers` | as in Clio: the first offers of a book, `limit` 1 to 100 (default 60), with `owner_funds`, `taker_gets_funded`, `taker_pays_funded` and `quality` worked out from the owners' balances, reserves, freezes and transfer rates with xrpld's arithmetic (`Number` in its large range, rounding to nearest, as in libxrpl 3.3.0, which Clio 2.8 uses). Books in a permissioned `domain` too. On the hot state only, as `ledger_data` |
+| `amm_info` | as in Clio: an AMM by `asset` and `asset2` or by `amm_account`, with the pool's balances, LP tokens (the whole supply, or what `account` holds), auction and vote slots, and whether its assets are frozen |
+| `get_aggregate_price` | as in Clio: mean, standard deviation and median of the prices up to 200 oracles give for `base_asset` and `quote_asset`, looking back through an oracle's last three updates for the pair, with `trim` (1 to 25 percent) and `time_threshold` |
 
-State exists from the hot store's snapshot onward. A state query for an older ledger returns `lgrNotFound`, unless the server was started with a version index over cold history (`--old-state`): then `account_info`, `ledger_entry`, `account_lines`, `account_objects`, `vault_info` and `feature` also answer on the ledgers it covers, which `server_info` gives as `astraea.old_state_ledgers`. Other state methods, and every request to a public listener, still get `lgrNotFound` there.
+State exists from the hot store's snapshot onward. A state query for an older ledger returns `lgrNotFound`, unless the server was started with a version index over cold history (`--old-state`): then `account_info`, `ledger_entry`, `account_lines`, `account_objects`, `account_channels`, `account_currencies`, `gateway_balances`, `noripple_check`, `deposit_authorized`, `amm_info`, `get_aggregate_price`, `vault_info` and `feature` also answer on the ledgers it covers, which `server_info` gives as `astraea.old_state_ledgers`. Other state methods, and every request to a public listener, still get `lgrNotFound` there.
 
 ### NFT index
 
@@ -63,7 +70,7 @@ Where the answers differ from Clio's:
 
 ### Server
 
-`server_info` and `ping` are answered locally. `server_info` includes Clio's fields plus a few of Astraea's own:
+`server_info`, `ping` and `random` are answered locally, and so is `ledger_index` (the last ledger closed before a `date`, or the newest one), as in Clio. `server_info` includes Clio's fields plus a few of Astraea's own:
 
 | Field | Meaning |
 |---|---|
@@ -79,7 +86,7 @@ Where the answers differ from Clio's:
 
 When the server is started with `--forward-rpc`, these go to the node the way Clio sends them:
 
-- `fee`, `server_state`, `ledger_current`, `server_definitions`;
+- `fee`, `server_state`, `ledger_current`, `server_definitions`, `ledger_closed`, `channel_verify`;
 - public read methods asked about the open ledger (`ledger_index` of `"current"` or `"closed"`): `account_info`, `account_lines`, `account_objects`, `account_offers`, `account_channels`, `account_currencies`, `account_nfts`, `amm_info`, `book_offers`, `book_changes`, `deposit_authorized`, `gateway_balances`, `ledger`, `ledger_data`, `ledger_entry`, `nft_buy_offers`, `nft_sell_offers`, `noripple_check`, `ripple_path_find`, `vault_info`;
 - `account_info` and `ledger` with `"queue": true`.
 

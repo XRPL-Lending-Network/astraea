@@ -139,6 +139,9 @@ const OWN_METHODS: &[&str] = &[
     "noripple_check",
     "account_channels",
     "deposit_authorized",
+    "book_offers",
+    "amm_info",
+    "get_aggregate_price",
     "subscribe",
     "unsubscribe",
 ];
@@ -282,21 +285,24 @@ fn slow_down_http() -> Response {
 }
 
 /// Methods whose answer depends only on the ledger asked for.
-const FIXED_BY_LEDGER: [&str; 28] = [
-    "account_info",
-    "account_lines",
+const FIXED_BY_LEDGER: [&str; 31] = [
     "account_channels",
     "account_currencies",
+    "account_info",
+    "account_lines",
     "account_mptoken_issuances",
     "account_mptokens",
     "account_nfts",
     "account_objects",
     "account_offers",
     "account_tx",
+    "amm_info",
     "book_changes",
+    "book_offers",
     "deposit_authorized",
     "feature",
     "gateway_balances",
+    "get_aggregate_price",
     "ledger",
     "ledger_data",
     "ledger_entry",

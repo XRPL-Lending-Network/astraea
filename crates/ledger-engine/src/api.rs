@@ -768,6 +768,9 @@ impl Engine {
             "noripple_check" => self.noripple_check(p, api),
             "account_channels" => self.account_channels(p),
             "deposit_authorized" => self.deposit_authorized(p),
+            "book_offers" => self.book_offers(p),
+            "amm_info" => self.amm_info(p),
+            "get_aggregate_price" => self.get_aggregate_price(p),
             _ => Err(rpc_err("unknownCmd", 32, "Unknown method.")),
         }
     }
@@ -1755,7 +1758,7 @@ impl Engine {
     /// `supported` from the table (crate::amendments). One amendment by
     /// `feature`, its name or ID; the admin part (`vetoed`) is refused.
     /// IDs (upper-case hex) in the Amendments object of ledger `seq`.
-    fn enabled_amendments(&self, seq: u32) -> Res<Vec<String>> {
+    pub(crate) fn enabled_amendments(&self, seq: u32) -> Res<Vec<String>> {
         let key = keylet(b'f', &[]);
         Ok(match self.state.get(&key, seq).map_err(internal)? {
             Some(data) => xrpl_json::ledger_entry(&key, &data)
