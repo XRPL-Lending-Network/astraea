@@ -21,11 +21,13 @@ use serde_json::{Map, Value, json};
 use crate::api::RpcError;
 
 /// Methods that go to the node.
-pub const FORWARDED: [&str; 4] = [
+pub const FORWARDED: [&str; 6] = [
     "server_state",
     "fee",
     "ledger_current",
     "server_definitions",
+    "ledger_closed",
+    "channel_verify",
 ];
 /// Methods that Clio always serves itself, even for the current ledger.
 const CLIO_ONLY: [&str; 6] = [

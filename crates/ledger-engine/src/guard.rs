@@ -129,7 +129,8 @@ pub fn weight(method: &str, params: &Map<String, Value>) -> u64 {
     let flag = |k: &str| params.get(k).and_then(Value::as_bool).unwrap_or(false);
     match method {
         "proof_ledger" | "proof_tx" | "proof_entry" => 10,
-        "ledger_data" => 5,
+        // These walk an account's whole owner directory, however large.
+        "ledger_data" | "gateway_balances" | "account_currencies" | "noripple_check" => 5,
         "ledger" if flag("transactions") && flag("expand") => 5,
         "account_tx" | "nft_history" | "book_changes" | "nfts_by_issuer" => 2,
         // The work falls on a node, which doesn't limit us.

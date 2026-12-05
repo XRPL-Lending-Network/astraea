@@ -20,13 +20,13 @@ use crate::xrpl_json::{self, number_text};
 
 /// Issued amount: sign, mantissa in [10^15, 10^16) (0 for zero), exponent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Iou {
-    neg: bool,
-    m: u64,
-    e: i32,
+pub(crate) struct Iou {
+    pub(crate) neg: bool,
+    pub(crate) m: u64,
+    pub(crate) e: i32,
 }
 
-const IOU_ZERO: Iou = Iou {
+pub(crate) const IOU_ZERO: Iou = Iou {
     neg: false,
     m: 0,
     e: 0,
@@ -115,7 +115,7 @@ fn iou(neg: bool, v: u128, e: i32) -> Option<Iou> {
 }
 
 /// `IOUAmount` addition: both sides go to `Number`, the sum comes back as an issued amount.
-fn iou_add(a: Iou, b: Iou) -> Option<Iou> {
+pub(crate) fn iou_add(a: Iou, b: Iou) -> Option<Iou> {
     if b.m == 0 {
         return Some(a);
     }
@@ -143,28 +143,28 @@ fn iou_add(a: Iou, b: Iou) -> Option<Iou> {
 
 /// Amount of an offer side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Amount {
+pub(crate) enum Amount {
     Drops(i64),
     Iou(Iou),
     Mpt(i64),
 }
 
 impl Amount {
-    fn is_zero(&self) -> bool {
+    pub(crate) fn is_zero(&self) -> bool {
         match *self {
             Amount::Drops(v) | Amount::Mpt(v) => v == 0,
             Amount::Iou(x) => x.m == 0,
         }
     }
 
-    fn is_negative(&self) -> bool {
+    pub(crate) fn is_negative(&self) -> bool {
         match *self {
             Amount::Drops(v) | Amount::Mpt(v) => v < 0,
             Amount::Iou(x) => x.neg && x.m != 0,
         }
     }
 
-    fn neg(self) -> Amount {
+    pub(crate) fn neg(self) -> Amount {
         match self {
             Amount::Drops(v) => Amount::Drops(-v),
             Amount::Mpt(v) => Amount::Mpt(-v),
@@ -175,7 +175,7 @@ impl Amount {
         }
     }
 
-    fn add(self, o: Amount) -> Option<Amount> {
+    pub(crate) fn add(self, o: Amount) -> Option<Amount> {
         match (self, o) {
             (Amount::Drops(a), Amount::Drops(b)) => a.checked_add(b).map(Amount::Drops),
             (Amount::Mpt(a), Amount::Mpt(b)) => a.checked_add(b).map(Amount::Mpt),
@@ -231,7 +231,7 @@ fn divide(num: Amount, den: Amount) -> Option<Iou> {
 }
 
 /// `STAmount` order for rates.
-fn less(a: Iou, b: Iou) -> bool {
+pub(crate) fn less(a: Iou, b: Iou) -> bool {
     let (an, bn) = (a.neg && a.m != 0, b.neg && b.m != 0);
     if an != bn {
         return an;
@@ -255,7 +255,7 @@ fn rate_text(x: Iou) -> String {
 
 /// Issued amount from its JSON text, as `STAmount::getText` wrote it: exact,
 /// at most 16 digits.
-fn parse_iou(s: &str) -> Option<Iou> {
+pub(crate) fn parse_iou(s: &str) -> Option<Iou> {
     let (neg, s) = match s.strip_prefix('-') {
         Some(r) => (true, r),
         None => (false, s),

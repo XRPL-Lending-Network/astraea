@@ -131,6 +131,14 @@ const OWN_METHODS: &[&str] = &[
     "proof_ledger",
     "proof_tx",
     "proof_entry",
+    "random",
+    "ledger_index",
+    "transaction_entry",
+    "account_currencies",
+    "gateway_balances",
+    "noripple_check",
+    "account_channels",
+    "deposit_authorized",
     "subscribe",
     "unsubscribe",
 ];
@@ -274,9 +282,11 @@ fn slow_down_http() -> Response {
 }
 
 /// Methods whose answer depends only on the ledger asked for.
-const FIXED_BY_LEDGER: [&str; 22] = [
+const FIXED_BY_LEDGER: [&str; 28] = [
     "account_info",
     "account_lines",
+    "account_channels",
+    "account_currencies",
     "account_mptoken_issuances",
     "account_mptokens",
     "account_nfts",
@@ -284,7 +294,9 @@ const FIXED_BY_LEDGER: [&str; 22] = [
     "account_offers",
     "account_tx",
     "book_changes",
+    "deposit_authorized",
     "feature",
+    "gateway_balances",
     "ledger",
     "ledger_data",
     "ledger_entry",
@@ -294,8 +306,10 @@ const FIXED_BY_LEDGER: [&str; 22] = [
     "nft_info",
     "nft_sell_offers",
     "nfts_by_issuer",
+    "noripple_check",
     "proof_entry",
     "proof_ledger",
+    "transaction_entry",
     "vault_info",
 ];
 

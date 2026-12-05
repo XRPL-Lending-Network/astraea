@@ -108,7 +108,7 @@ fn type_filter(p: &Map<String, Value>, owned: bool) -> Res<Option<&'static str>>
 }
 
 /// limit for account objects: integer ≥ 1, clamped to [10, 400].
-fn owned_limit(p: &Map<String, Value>) -> Res<u32> {
+pub(crate) fn owned_limit(p: &Map<String, Value>) -> Res<u32> {
     match p.get("limit") {
         None => Ok(OWNED_LIMIT_DEFAULT),
         Some(v) => v
@@ -141,7 +141,7 @@ fn spelled_out(e: RpcError) -> RpcError {
 }
 
 /// marker for account objects: "key hex,page number".
-fn parse_cursor(p: &Map<String, Value>) -> Res<Option<([u8; 32], u32)>> {
+pub(crate) fn parse_cursor(p: &Map<String, Value>) -> Res<Option<([u8; 32], u32)>> {
     let s = match p.get("marker") {
         None => return Ok(None),
         Some(Value::String(s)) => s,
@@ -170,7 +170,7 @@ pub(crate) fn h256(node: &Map<String, Value>, field: &str) -> [u8; 32] {
         .unwrap_or([0; 32])
 }
 
-fn u32_field(node: &Map<String, Value>, field: &str) -> u64 {
+pub(crate) fn u32_field(node: &Map<String, Value>, field: &str) -> u64 {
     node.get(field).and_then(Value::as_u64).unwrap_or(0)
 }
 
@@ -299,7 +299,7 @@ impl Engine {
 
     /// Walks account objects: `visit` gets the key and object. Returns a
     /// continuation marker if the entries ran out before the directory did.
-    fn owned(
+    pub(crate) fn owned(
         &self,
         account: &[u8; 20],
         seq: u32,

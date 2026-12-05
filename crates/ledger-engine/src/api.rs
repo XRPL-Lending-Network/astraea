@@ -316,6 +316,68 @@ pub(crate) fn strict_bool(p: &Map<String, Value>, field: &str) -> Res<bool> {
     }
 }
 
+/// An account field as Clio's `accountValidator` checks it: a missing
+/// required field, a value that is not a string, and an address that does not
+/// decode are three different errors.
+pub(crate) fn account_field(
+    p: &Map<String, Value>,
+    key: &str,
+    required: bool,
+) -> Res<Option<[u8; 20]>> {
+    match p.get(key) {
+        None if required => Err(invalid_params(&format!("Required field '{key}' missing"))),
+        None => Ok(None),
+        Some(Value::String(s)) => decode_account(s)
+            .map(Some)
+            .ok_or_else(|| rpc_err("actMalformed", 35, format!("{key}Malformed"))),
+        Some(_) => Err(invalid_params(&format!("{key}NotString"))),
+    }
+}
+
+/// Days since 1970-01-01 of a date (Hinnant's algorithm, the inverse of `civil`).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Unix seconds of a ledger_index `date`, read as Clio reads it with
+/// `strptime("%Y-%m-%dT%TZ")` and `timegm`: fields of up to their width in
+/// digits, anything after the `Z` ignored.
+fn utc_seconds(s: &str) -> Option<i64> {
+    let b = s.as_bytes();
+    let mut at = 0;
+    // A field of up to `width` digits in [lo, hi], after separator `sep`.
+    let mut field = |sep: Option<u8>, width: usize, lo: i64, hi: i64| -> Option<i64> {
+        if let Some(c) = sep {
+            if b.get(at) != Some(&c) {
+                return None;
+            }
+            at += 1;
+        }
+        let start = at;
+        while at < b.len() && at - start < width && b[at].is_ascii_digit() {
+            at += 1;
+        }
+        let n: i64 = s.get(start..at)?.parse().ok()?;
+        (lo..=hi).contains(&n).then_some(n)
+    };
+    let y = field(None, 4, 0, 9999)?;
+    let mo = field(Some(b'-'), 2, 1, 12)?;
+    let d = field(Some(b'-'), 2, 1, 31)?;
+    let hh = field(Some(b'T'), 2, 0, 23)?;
+    let mm = field(Some(b':'), 2, 0, 59)?;
+    let ss = field(Some(b':'), 2, 0, 61)?;
+    if b.get(at) != Some(&b'Z') {
+        return None;
+    }
+    Some(days_from_civil(y, mo, d) * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
 pub(crate) fn as_u32(v: &Value) -> Option<u32> {
     match v {
         Value::Number(n) => n.as_u64().and_then(|n| u32::try_from(n).ok()),
@@ -698,6 +760,14 @@ impl Engine {
             "proof_ledger" => self.proof_ledger(p),
             "proof_tx" => self.proof_tx(p),
             "proof_entry" => self.proof_entry(p),
+            "random" => self.random(),
+            "ledger_index" => self.ledger_index(p),
+            "transaction_entry" => self.transaction_entry(p, api),
+            "account_currencies" => self.account_currencies(p),
+            "gateway_balances" => self.gateway_balances(p, api),
+            "noripple_check" => self.noripple_check(p, api),
+            "account_channels" => self.account_channels(p),
+            "deposit_authorized" => self.deposit_authorized(p),
             _ => Err(rpc_err("unknownCmd", 32, "Unknown method.")),
         }
     }
@@ -1833,6 +1903,107 @@ impl Engine {
 /// The position right after an account_tx marker in the walk direction; `None` means
 /// there is nothing further.
 /// TransactionIndex from metadata.
+/// Methods Clio serves that need little more than a ledger: random,
+/// ledger_index and transaction_entry.
+impl Engine {
+    /// random: 256 random bits from the operating system, as hex.
+    fn random(&self) -> Res<Map<String, Value>> {
+        use std::io::Read as _;
+        let mut b = [0u8; 32];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut b))
+            .map_err(|e| internal(format!("no random bytes: {e}")))?;
+        let mut m = Map::new();
+        m.insert("random".into(), json!(hex::encode_upper(b)));
+        Ok(m)
+    }
+
+    /// ledger_index: the last ledger closed at or before `date`, or the
+    /// latest one without it. As in Clio, a date before the first ledger
+    /// served is lgrNotFound.
+    fn ledger_index(&self, p: &Map<String, Value>) -> Res<Map<String, Value>> {
+        let date = match p.get("date") {
+            None => None,
+            Some(Value::String(s)) => {
+                Some(utc_seconds(s).ok_or_else(|| invalid_params("Invalid parameters."))?)
+            }
+            Some(_) => return Err(invalid_params("Invalid parameters.")),
+        };
+        let (min, max) = self.range()?;
+        let seq = match date {
+            None => max,
+            Some(t) => {
+                let after = |seq: u32| -> Res<bool> {
+                    let (_, h) = self.header(seq)?;
+                    Ok(t < i64::from(h.close_time) + RIPPLE_EPOCH)
+                };
+                if after(min)? {
+                    return Err(rpc_err("lgrNotFound", 21, "ledgerNotInRange"));
+                }
+                // The first ledger closed after the date; the one before it.
+                let (mut lo, mut hi) = (min, max + 1);
+                while lo < hi {
+                    crate::limits::check_rpc()?;
+                    let mid = lo + (hi - lo) / 2;
+                    if after(mid)? {
+                        hi = mid;
+                    } else {
+                        lo = mid + 1;
+                    }
+                }
+                if lo > max { max } else { (lo - 1).max(min) }
+            }
+        };
+        let (_, h) = self.header(seq)?;
+        let mut m = Map::new();
+        m.insert("ledger_index".into(), json!(seq));
+        m.insert("ledger_hash".into(), json!(hex::encode_upper(h.hash())));
+        m.insert("closed".into(), json!(time_iso(h.close_time)));
+        m.insert("validated".into(), json!(true));
+        Ok(m)
+    }
+
+    /// transaction_entry: a transaction, only if it is in the ledger asked for.
+    fn transaction_entry(&self, p: &Map<String, Value>, api: u32) -> Res<Map<String, Value>> {
+        let id = match p.get("tx_hash") {
+            None => return Err(rpc_err("fieldNotFoundTransaction", 5006, "Missing field.")),
+            Some(Value::String(_)) => hash256(&p["tx_hash"], "tx_hash")?,
+            Some(_) => return Err(invalid_params("tx_hashNotString")),
+        };
+        let seq = self.resolve(p)?;
+        let not_found = || rpc_err("transactionNotFound", 29, "Transaction not found.");
+        let at = match self.state.tx_location(&id).map_err(internal)? {
+            Some(at) => Some(at),
+            None => self.cold_tx(&id)?,
+        };
+        let pos = match at {
+            Some((s, pos)) if s == seq => pos,
+            _ => return Err(not_found()),
+        };
+        let l = self.ledger(seq)?;
+        let (tx, meta) = l.transactions.get(pos as usize).ok_or_else(not_found)?;
+        let (_, h) = self.header(seq)?;
+        let e = self.expand(tx, meta, seq, api, false, false)?;
+        let mut t = e.tx;
+        let mut m = Map::new();
+        m.insert("validated".into(), json!(true));
+        m.insert(
+            if api > 1 { "meta" } else { "metadata" }.into(),
+            Value::Object(e.meta),
+        );
+        m.insert("ledger_index".into(), json!(seq));
+        m.insert("ledger_hash".into(), json!(hex::encode_upper(h.hash())));
+        if api > 1 {
+            m.insert("close_time_iso".into(), json!(time_iso(h.close_time)));
+            if let Some(hash) = t.remove("hash") {
+                m.insert("hash".into(), hash);
+            }
+        }
+        m.insert("tx_json".into(), Value::Object(t));
+        Ok(m)
+    }
+}
+
 fn tx_index_of(meta: &[u8]) -> Option<u32> {
     use witness_core::stobject::{self, FieldId, types};
     // Canonical metadata starts with TransactionIndex (UInt32 is the lowest
@@ -2204,6 +2375,31 @@ mod tests {
             "2026-Oct-24 17:39:52.000000000 UTC"
         );
         assert_eq!(time_iso(0), "2000-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn ledger_index_dates_read_like_strptime() {
+        // The ripple epoch and the close time above, back from their text.
+        assert_eq!(utc_seconds("2000-01-01T00:00:00Z"), Some(RIPPLE_EPOCH));
+        assert_eq!(
+            utc_seconds("2026-10-24T17:39:52Z"),
+            Some(846_178_792 + RIPPLE_EPOCH)
+        );
+        // Short fields and anything after the Z pass, as with strptime.
+        assert_eq!(
+            utc_seconds("2026-1-2T3:4:5Zjunk"),
+            utc_seconds("2026-01-02T03:04:05Z")
+        );
+        for bad in [
+            "2026-13-01T00:00:00Z",
+            "2026-01-01 00:00:00Z",
+            "2026-01-01T00:00:00",
+            "x",
+        ] {
+            assert_eq!(utc_seconds(bad), None, "{bad}");
+        }
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(days_from_civil(2000, 3, 1), 11_017);
     }
 
     #[test]
