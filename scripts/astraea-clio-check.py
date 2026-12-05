@@ -56,10 +56,12 @@ def amendment_id(name):
 KNOWN = [
     ("account_mptoken_issuances", r"\.mpt_issuances\[\d+\]\.mpt_issuance_id$",
      "Clio 2.8 prints the issuance object's key here; Clio 2.9 and Astraea print the 24-byte MPTID"),
-    ("feature", r"^(\.features)?\.(%s)$" % "|".join(map(amendment_id, ["fixBatchV1_2", "fixCleanup3_4_0"])),
-     "Astraea knows the amendments of xrpld 3.4.1; Clio 2.8 was built with an older libxrpl"),
+    ("feature", r"^(\.features)?\.(%s)$" % "|".join(map(amendment_id, [
+         "fixBatchV1_2", "fixCleanup3_4_0", "Cosign", "SmartEscrow", "LendingProtocolV1_2",
+         "fixCleanup3_5_0", "ConfidentialMPTKeyRotation"])),
+     "Astraea knows the amendments of xrpld 3.5.0; Clio 2.8 was built with an older libxrpl"),
     ("feature", r"^(\.features)?\.%s\.supported$" % amendment_id("LendingProtocolV1_1"),
-     "xrpld 3.4.1 supports LendingProtocolV1_1; the libxrpl of Clio 2.8 does not"),
+     "xrpld 3.5.0 supports LendingProtocolV1_1; the libxrpl of Clio 2.8 does not"),
     # Asked for one of those by name, Clio 2.8 answers badFeature and Astraea
     # answers with the amendment and the ledger.
     ("feature", r"^\.(error|error_code|error_message|ledger_hash|ledger_index|validated|type)$",

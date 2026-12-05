@@ -129,7 +129,7 @@ Answers that can never change (a transaction, or anything about a ledger named b
 
 ## Updating for an xrpld release
 
-Astraea reads XRPL binary with the tables of one xrpld release: fields, transaction and object types and result codes in `crates/ledger-engine/definitions.json` (now xrpld 3.4.1), and the amendments in `crates/ledger-engine/src/amendments.rs`, which `feature` answers from. A newer xrpld can bring parts that are not in them. The loader does not stop on such a ledger: it stores it as it came, so hashes, root checks and proofs stay valid, and indexes a transaction whose metadata it cannot read under its hash and sender only. What it cannot do is turn the new parts into JSON: a request that has to render them gets an error until a release with new tables is running.
+Astraea reads XRPL binary with the tables of one xrpld release: fields, transaction and object types and result codes in `crates/ledger-engine/definitions.json` (now xrpld 3.5.0), and the amendments in `crates/ledger-engine/src/amendments.rs`, which `feature` answers from. A newer xrpld can bring parts that are not in them. The loader does not stop on such a ledger: it stores it as it came, so hashes, root checks and proofs stay valid, and indexes a transaction whose metadata it cannot read under its hash and sender only. What it cannot do is turn the new parts into JSON: a request that has to render them gets an error until a release with new tables is running.
 
 So the order is:
 

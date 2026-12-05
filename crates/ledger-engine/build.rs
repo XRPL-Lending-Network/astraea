@@ -1,4 +1,5 @@
-//! xrpld gRPC client code from the protocol definitions (proto/, rippled 3.4.1).
+//! xrpld gRPC client code from the protocol definitions (proto/, rippled 3.4.1,
+//! unchanged in 3.5.0).
 //! protox compiles the definitions without an external protoc.
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

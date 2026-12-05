@@ -6,8 +6,9 @@
 //! by ID, and errors. The server holds the object from its snapshot at ledger
 //! 1000 and serves ledger 1001.
 //!
-//! Astraea's list is xrpld 3.4.1's; Clio 2.8 was built with an older libxrpl.
-//! So Astraea also knows fixBatchV1_2 and fixCleanup3_4_0, and supports
+//! Astraea's list is xrpld 3.5.0's; Clio 2.8 was built with an older libxrpl.
+//! So Astraea also knows fixBatchV1_2, fixCleanup3_4_0 and the five amendments
+//! new in 3.5.0, and supports
 //! LendingProtocolV1_1, and the test allows exactly these differences.
 
 // An integration test is a crate of its own, outside `cfg(test)`: the workspace
@@ -27,8 +28,16 @@ use witness_core::ledger::LedgerHeader;
 const AT: u32 = 1001;
 
 /// Amendments newer than the libxrpl of Clio 2.8.
-const NEWER: [&str; 2] = ["fixBatchV1_2", "fixCleanup3_4_0"];
-/// Supported in xrpld 3.4.1, not in the libxrpl of Clio 2.8.
+const NEWER: [&str; 7] = [
+    "fixBatchV1_2",
+    "fixCleanup3_4_0",
+    "Cosign",
+    "SmartEscrow",
+    "LendingProtocolV1_2",
+    "fixCleanup3_5_0",
+    "ConfidentialMPTKeyRotation",
+];
+/// Supported in xrpld 3.5.0, not in the libxrpl of Clio 2.8.
 const NOW_SUPPORTED: [&str; 1] = ["LendingProtocolV1_1"];
 
 fn fixture() -> Value {
@@ -119,7 +128,7 @@ fn feature_matches_clio() {
                 }
                 assert!(!clio.contains_key("error"), "{p:?}: Clio gave {clio:?}");
                 if let Some(Value::Object(all)) = ours.remove("features") {
-                    assert_eq!(all.len(), 117);
+                    assert_eq!(all.len(), ledger_engine::amendments::AMENDMENTS.len());
                     ours.insert("features".into(), Value::Object(as_clio_28(all)));
                 } else {
                     ours = as_clio_28(ours);

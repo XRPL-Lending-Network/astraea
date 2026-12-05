@@ -1,6 +1,6 @@
 //! Transaction result codes and their messages: `engine_result_code` and
 //! `engine_result_message` in subscription messages. The `transResults` table
-//! from `src/libxrpl/protocol/TER.cpp` in xrpld 3.4.1; codes checked against
+//! from `src/libxrpl/protocol/TER.cpp` in xrpld 3.5.0; codes checked against
 //! `server_definitions` from a node of the same version.
 
 /// (name, code, message), sorted by name.
@@ -19,6 +19,11 @@ const RESULTS: &[(&str, i32, &str)] = &[
     ("tecARRAY_TOO_LARGE", 191, "Array is too large."),
     ("tecBAD_CREDENTIALS", 193, "Bad credentials."),
     ("tecBAD_PROOF", 199, "Proof cannot be verified"),
+    (
+        "tecBYTECODE_REJECTED",
+        202,
+        "The custom WASM code that was run rejected your transaction.",
+    ),
     (
         "tecCANT_ACCEPT_OWN_NFTOKEN_OFFER",
         158,
@@ -174,6 +179,11 @@ const RESULTS: &[(&str, i32, &str)] = &[
         160,
         "A requested object could not be located.",
     ),
+    (
+        "tecOUT_OF_GAS",
+        201,
+        "The WASM code ran out of gas during execution.",
+    ),
     ("tecOVERSIZE", 145, "Object exceeded serialization limits."),
     ("tecOWNERS", 132, "Non-zero owner count."),
     ("tecPATH_DRY", 128, "Path could not send partial amount."),
@@ -321,7 +331,17 @@ const RESULTS: &[(&str, i32, &str)] = &[
         -186,
         "A signature is provided for a non-signer.",
     ),
+    (
+        "tefBYTECODE_NOT_INCLUDED",
+        -174,
+        "WASM code requires a field that was not included.",
+    ),
     ("tefCREATED", -194, "Can't add an already created account."),
+    (
+        "tefEXCEEDS_LIMIT",
+        -172,
+        "The transaction exceeds a limit set by fee voting.",
+    ),
     ("tefEXCEPTION", -193, "Unexpected program state."),
     ("tefFAILURE", -199, "Failed to apply."),
     ("tefINTERNAL", -192, "Internal error."),
@@ -349,6 +369,11 @@ const RESULTS: &[(&str, i32, &str)] = &[
     ),
     ("tefNO_AUTH_REQUIRED", -191, "Auth is not required."),
     (
+        "tefNO_BYTECODE",
+        -175,
+        "There is no WASM code to run, but a WASM-specific field was included.",
+    ),
+    (
         "tefNO_DST_PARTIAL",
         -177,
         "Partial payment to create account not allowed.",
@@ -358,6 +383,11 @@ const RESULTS: &[(&str, i32, &str)] = &[
         "tefPAST_SEQ",
         -190,
         "This sequence number has already passed.",
+    ),
+    (
+        "tefTEMP_DISABLED",
+        -173,
+        "The transaction requires logic that is currently temporarily disabled.",
     ),
     ("tefTOO_BIG", -181, "Transaction affects too many items."),
     (
@@ -524,6 +554,11 @@ const RESULTS: &[(&str, i32, &str)] = &[
         "Malformed: A field contains an invalid account ID.",
     ),
     (
+        "temINVALID_BYTECODE",
+        -247,
+        "Malformed: Provided byte code is invalid.",
+    ),
+    (
         "temINVALID_COUNT",
         -266,
         "Malformed: Count field outside valid range.",
@@ -615,6 +650,7 @@ const RESULTS: &[(&str, i32, &str)] = &[
     ("terPRE_TICKET", -88, "Ticket is not yet in ledger."),
     ("terQUEUED", -89, "Held until escalated fee drops."),
     ("terRETRY", -99, "Retry transaction."),
+    ("terTICKET_RESERVED", -82, "Ticket is reserved."),
     (
         "tesSUCCESS",
         0,
@@ -649,5 +685,18 @@ mod tests {
             Some((128, "Path could not send partial amount."))
         );
         assert_eq!(result("tecNOPE"), None);
+    }
+
+    /// Every result in `definitions.json` has its message here, with the same code.
+    #[test]
+    fn results_match_definitions() {
+        let defs: serde_json::Value =
+            serde_json::from_str(include_str!("../definitions.json")).unwrap();
+        let table = defs["TRANSACTION_RESULTS"].as_object().unwrap();
+        assert_eq!(table.len(), RESULTS.len());
+        for (name, code) in table {
+            let found = result(name).map(|(c, _)| i64::from(c));
+            assert_eq!(found, code.as_i64(), "{name}");
+        }
     }
 }

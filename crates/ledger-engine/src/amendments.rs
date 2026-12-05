@@ -1,12 +1,17 @@
-//! Amendments `feature` knows: every amendment of xrpld 3.4.1
+//! Amendments `feature` knows: every amendment of xrpld 3.5.0
 //! (`include/xrpl/protocol/detail/features.macro`, newest first, with
 //! `supported` as there; retired ones are supported), then amendments that
-//! older xrpld versions knew and 3.4.1 dropped, which Clio 2.8 still lists as
+//! older xrpld versions knew and 3.5.0 dropped, which Clio 2.8 still lists as
 //! not supported. An amendment's ID is SHA-512Half of its name. Update the
 //! table with each xrpld release, together with `definitions.json`.
 
-/// Name and whether xrpld 3.4.1 supports it.
-pub const AMENDMENTS: [(&str, bool); 117] = [
+/// Name and whether xrpld 3.5.0 supports it.
+pub const AMENDMENTS: [(&str, bool); 122] = [
+    ("Cosign", false),
+    ("SmartEscrow", false),
+    ("LendingProtocolV1_2", false),
+    ("fixCleanup3_5_0", true),
+    ("ConfidentialMPTKeyRotation", false),
     ("fixBatchV1_2", true),
     ("fixCleanup3_4_0", true),
     ("Sponsor", true),
@@ -46,17 +51,16 @@ pub const AMENDMENTS: [(&str, bool); 117] = [
     ("fixEnforceNFTokenTrustline", true),
     ("fixReducedOffersV2", true),
     ("NFTokenMintOffer", true),
-    ("fixAMMv1_1", true),
     ("fixPreviousTxnID", true),
-    ("fixXChainRewardRounding", true),
     ("fixEmptyDID", true),
     ("PriceOracle", true),
     ("fixFillOrKill", true),
     ("DID", true),
-    ("XChainBridge", true),
     ("AMM", true),
     ("XRPFees", true),
     ("fixRemoveNFTokenAutoTrustLine", true),
+    ("XChainBridge", true),
+    ("fixXChainRewardRounding", true),
     ("fix1201", true),
     ("fix1368", true),
     ("fix1373", true),
@@ -72,6 +76,7 @@ pub const AMENDMENTS: [(&str, bool); 117] = [
     ("fix1781", true),
     ("fixAmendmentMajorityCalc", true),
     ("fixAMMOverflowOffer", true),
+    ("fixAMMv1_1", true),
     ("fixCheckThreading", true),
     ("fixDisallowIncomingV1", true),
     ("fixInnerObjTemplate", true),
@@ -115,7 +120,7 @@ pub const AMENDMENTS: [(&str, bool); 117] = [
     ("TicketBatch", true),
     ("TickSize", true),
     ("TrustSetAuth", true),
-    // Dropped before xrpld 3.4.1.
+    // Dropped before xrpld 3.5.0.
     ("Batch", false),
     ("InvariantsV1_1", false),
     ("NonFungibleTokensV1", false),

@@ -4,7 +4,7 @@
 //! compatibility with Clio means character-for-character compatibility with xrpld: field names,
 //! amounts as text, UInt64 as lowercase hex (five MPT fields
 //! as decimal), currency codes, and the names of transaction types, objects and
-//! results. Field and type names come from `server_definitions` of xrpld 3.4.1
+//! results. Field and type names come from `server_definitions` of xrpld 3.5.0
 //! (`definitions.json` next to the crate), not from memory.
 
 use std::collections::HashMap;

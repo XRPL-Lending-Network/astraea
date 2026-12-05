@@ -871,6 +871,96 @@
    }
   ],
   [
+   "IssuerKeyEpoch",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": false,
+    "nth": 77,
+    "type": "UInt32"
+   }
+  ],
+  [
+   "AuditorKeyEpoch",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": false,
+    "nth": 78,
+    "type": "UInt32"
+   }
+  ],
+  [
+   "IssuerKeyMirrorEpoch",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": false,
+    "nth": 79,
+    "type": "UInt32"
+   }
+  ],
+  [
+   "AuditorKeyMirrorEpoch",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": false,
+    "nth": 80,
+    "type": "UInt32"
+   }
+  ],
+  [
+   "GasLimit",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": false,
+    "nth": 81,
+    "type": "UInt32"
+   }
+  ],
+  [
+   "BytecodeSizeLimit",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": false,
+    "nth": 82,
+    "type": "UInt32"
+   }
+  ],
+  [
+   "GasPrice",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": false,
+    "nth": 83,
+    "type": "UInt32"
+   }
+  ],
+  [
+   "Gas",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": false,
+    "nth": 84,
+    "type": "UInt32"
+   }
+  ],
+  [
+   "GasUsed",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": false,
+    "nth": 85,
+    "type": "UInt32"
+   }
+  ],
+  [
    "IndexNext",
    {
     "isSerialized": true,
@@ -1507,6 +1597,16 @@
     "isSigningField": true,
     "isVLEncoded": false,
     "nth": 41,
+    "type": "Hash256"
+   }
+  ],
+  [
+   "ProposalID",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": false,
+    "nth": 42,
     "type": "Hash256"
    }
   ],
@@ -2241,6 +2341,46 @@
    }
   ],
   [
+   "Bytecode",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": true,
+    "nth": 47,
+    "type": "Blob"
+   }
+  ],
+  [
+   "RecoveryKey",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": true,
+    "nth": 48,
+    "type": "Blob"
+   }
+  ],
+  [
+   "InitialIssuerEncryptionKey",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": true,
+    "nth": 49,
+    "type": "Blob"
+   }
+  ],
+  [
+   "IssuerMirrorEncryptionKey",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": true,
+    "nth": 50,
+    "type": "Blob"
+   }
+  ],
+  [
    "Account",
    {
     "isSerialized": true,
@@ -2491,6 +2631,16 @@
    }
   ],
   [
+   "SigningFor",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": true,
+    "nth": 32,
+    "type": "AccountID"
+   }
+  ],
+  [
    "Number",
    {
     "isSerialized": true,
@@ -2661,6 +2811,26 @@
    }
   ],
   [
+   "YieldUnrealized",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": false,
+    "nth": 18,
+    "type": "Number"
+   }
+  ],
+  [
+   "AssetsDeployed",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": false,
+    "nth": 19,
+    "type": "Number"
+   }
+  ],
+  [
    "LoanScale",
    {
     "isSerialized": true,
@@ -2677,6 +2847,16 @@
     "isSigningField": true,
     "isVLEncoded": false,
     "nth": 2,
+    "type": "Int32"
+   }
+  ],
+  [
+   "VMReturnCode",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": false,
+    "nth": 3,
     "type": "Int32"
    }
   ],
@@ -2977,6 +3157,16 @@
     "isSigningField": false,
     "isVLEncoded": false,
     "nth": 38,
+    "type": "STObject"
+   }
+  ],
+  [
+   "ProposedTransaction",
+   {
+    "isSerialized": true,
+    "isSigningField": true,
+    "isVLEncoded": false,
+    "nth": 39,
     "type": "STObject"
    }
   ],
@@ -3601,6 +3791,7 @@
   "SignerList": 83,
   "Sponsorship": 144,
   "Ticket": 84,
+  "TransactionProposal": 145,
   "Vault": 132,
   "XChainOwnedClaimID": 113,
   "XChainOwnedCreateAccountClaimID": 116
@@ -3616,6 +3807,7 @@
   "tecARRAY_TOO_LARGE": 191,
   "tecBAD_CREDENTIALS": 193,
   "tecBAD_PROOF": 199,
+  "tecBYTECODE_REJECTED": 202,
   "tecCANT_ACCEPT_OWN_NFTOKEN_OFFER": 158,
   "tecCLAIM": 100,
   "tecCRYPTOCONDITION_ERROR": 146,
@@ -3659,6 +3851,7 @@
   "tecNO_SUITABLE_NFTOKEN_PAGE": 155,
   "tecNO_TARGET": 138,
   "tecOBJECT_NOT_FOUND": 160,
+  "tecOUT_OF_GAS": 201,
   "tecOVERSIZE": 145,
   "tecOWNERS": 132,
   "tecPATH_DRY": 128,
@@ -3698,7 +3891,9 @@
   "tefBAD_PATH_COUNT": -176,
   "tefBAD_QUORUM": -185,
   "tefBAD_SIGNATURE": -186,
+  "tefBYTECODE_NOT_INCLUDED": -174,
   "tefCREATED": -194,
+  "tefEXCEEDS_LIMIT": -172,
   "tefEXCEPTION": -193,
   "tefFAILURE": -199,
   "tefINTERNAL": -192,
@@ -3709,9 +3904,11 @@
   "tefNFTOKEN_IS_NOT_TRANSFERABLE": -179,
   "tefNOT_MULTI_SIGNING": -184,
   "tefNO_AUTH_REQUIRED": -191,
+  "tefNO_BYTECODE": -175,
   "tefNO_DST_PARTIAL": -177,
   "tefNO_TICKET": -180,
   "tefPAST_SEQ": -190,
+  "tefTEMP_DISABLED": -173,
   "tefTOO_BIG": -181,
   "tefWRONG_PRIOR": -189,
   "telBAD_DOMAIN": -398,
@@ -3768,6 +3965,7 @@
   "temEMPTY_DID": -254,
   "temINVALID": -277,
   "temINVALID_ACCOUNT_ID": -268,
+  "temINVALID_BYTECODE": -247,
   "temINVALID_COUNT": -266,
   "temINVALID_FLAG": -276,
   "temINVALID_INNER_BATCH": -250,
@@ -3800,6 +3998,7 @@
   "terPRE_TICKET": -88,
   "terQUEUED": -89,
   "terRETRY": -99,
+  "terTICKET_RESERVED": -82,
   "tesSUCCESS": 0
  },
  "TRANSACTION_TYPES": {
@@ -3820,7 +4019,9 @@
   "ConfidentialMPTClawback": 89,
   "ConfidentialMPTConvert": 85,
   "ConfidentialMPTConvertBack": 87,
+  "ConfidentialMPTHolderKeyUpdate": 93,
   "ConfidentialMPTMergeInbox": 86,
+  "ConfidentialMPTMirrorUpdate": 92,
   "ConfidentialMPTSend": 88,
   "CredentialAccept": 59,
   "CredentialCreate": 58,
@@ -3870,6 +4071,8 @@
   "SponsorshipSet": 91,
   "SponsorshipTransfer": 90,
   "TicketCreate": 10,
+  "TransactionProposalCancel": 94,
+  "TransactionProposalCreate": 95,
   "TrustSet": 20,
   "UNLModify": 102,
   "VaultClawback": 70,

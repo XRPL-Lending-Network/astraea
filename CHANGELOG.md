@@ -1,6 +1,16 @@
 # Changelog
 
-## 0.6.5
+## 0.6.6
+
+0.6.5 was not released on its own: everything below, including the changes deployed and pushed under that number, is part of 0.6.6.
+
+xrpld 3.5.0. Astraea reads the binary format of xrpld 3.5.0 and knows its amendments:
+
+- `definitions.json` is the `server_definitions` of an xrpld 3.5.0 node: 19 new fields (among them `YieldUnrealized` and `AssetsDeployed` of vaults, the key epochs and mirror keys of confidential MPTs, `ProposedTransaction`, `ProposalID` and the WASM gas fields), the `TransactionProposal` object, the transactions `ConfidentialMPTMirrorUpdate`, `ConfidentialMPTHolderKeyUpdate`, `TransactionProposalCreate` and `TransactionProposalCancel`, and eight result codes. Before, a ledger with any of them was stored and proved as usual but could not be shown as JSON. Nothing was removed or renumbered, so every ledger reads as before.
+- `feature` lists the five new amendments, `Cosign`, `SmartEscrow`, `LendingProtocolV1_2` and `ConfidentialMPTKeyRotation` (not supported by 3.5.0) and `fixCleanup3_5_0` (supported), in the order of 3.5.0's `features.macro`. Clio 2.8 does not know them; the feature test and the Clio check count them as the known difference they are.
+- Transaction streams name the new result codes with xrpld 3.5.0's messages.
+- The gRPC definitions the loader uses did not change in 3.5.0.
+- xrpld 3.5.0 also reworked some of its own RPC handlers, `account_currencies` and `noripple_check` among them. Astraea answers these as Clio 2.8 does, and Clio does not use xrpld's handlers.
 
 A review of the whole code base after 0.6.1: answers that differed from Clio, what an anonymous client could cost the server, what a crash in the middle of a write could leave behind, and what the verifier accepted. Most items have a test; the ones that need a client hanging up mid-request or a stalled socket do not.
 
