@@ -30,7 +30,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 base64 = "0.22"
 k256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
-ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast"] }
 ureq = "3"
 
 [workspace.lints.rust]
