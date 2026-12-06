@@ -190,8 +190,9 @@ fn amendments_object(enabled: &[[u8; 32]], majority: &[[u8; 32]]) -> Vec<u8> {
 #[test]
 fn amendments_missing_from_the_table_are_found() {
     let id = |name: &str| sha512_half(name.as_bytes());
-    let new = id("LendingProtocolV1_2");
-    let newer = id("fixCleanup3_5_0");
+    // Made-up names, so no later amendment table can contain them.
+    let new = id("ExampleAmendmentNotInXrpld");
+    let newer = id("fixExampleNotInXrpld");
     let object = amendments_object(
         &[id("AMM"), id("fixBatchV1_2"), new],
         &[id("SingleAssetVault"), newer],
