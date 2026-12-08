@@ -350,7 +350,9 @@ def build(rng, ours, groups, lo, hi, floor):
         # Books of offers seen, AMMs and price oracles: the methods that compute
         # amounts (funded offers, pool balances, price statistics).
         def issue(v):
-            if isinstance(v, str):
+            # An amount of XRP is a string; an AMM's Asset of XRP is
+            # {"currency": "XRP"}, with no issuer.
+            if isinstance(v, str) or "issuer" not in v:
                 return {"currency": "XRP"}
             return {"currency": v["currency"], "issuer": v["issuer"]}
         by_kind = collections.defaultdict(list)
