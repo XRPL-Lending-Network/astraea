@@ -1835,6 +1835,31 @@ impl StateStore {
         }
         let end = version_key(before, 0).to_vec();
         let mut from = version_key(after, u32::MAX).to_vec();
+        if self.base()?.is_some_and(|b| at >= b) {
+            // From the snapshot on, every object has its versions here, in key
+            // and then ledger order: one forward pass over them, without a seek
+            // per key. The object at `at` is the last version up to `at`, and
+            // an empty one means deleted.
+            let mut current: Option<KeyedObject> = None;
+            let range = (Bound::Excluded(from), Bound::Excluded(end));
+            for (n, g) in self.objects.range::<Vec<u8>, _>(range).enumerate() {
+                if n % 1024 == 0 {
+                    crate::limits::check()?;
+                }
+                let (k, v) = g.into_inner().map_err(err)?;
+                let key: [u8; 32] = k[..32].try_into().map_err(|_| "bad version key")?;
+                let seq = u32::from_be_bytes(k[32..36].try_into().map_err(|_| "bad version key")?);
+                if current.as_ref().is_some_and(|(c, _)| *c != key)
+                    && let Some((c, d)) = current.take().filter(|(_, d)| !d.is_empty())
+                {
+                    return Ok(Some((c, d)));
+                }
+                if seq <= at {
+                    current = Some((key, v.to_vec()));
+                }
+            }
+            return Ok(current.filter(|(_, d)| !d.is_empty()));
+        }
         loop {
             crate::limits::check()?;
             let next = self
@@ -2171,6 +2196,36 @@ mod tests {
                 .map(|o| o.unwrap().0[0])
                 .collect();
             assert_eq!(next(at, 1, 0xFF).map(|o| o.0), all.first().copied());
+        }
+        // Ledger 3 modifies 4: ledger 2 is no longer the tree's, so its answers
+        // come from the versions, deleted keys included.
+        let after3: Vec<_> = after
+            .iter()
+            .map(|(k, v)| (*k, if k[0] == 4 { vec![44] } else { v.clone() }))
+            .collect();
+        let l3 = Ledger {
+            header: header_with(3, root(&leaves(&after3))),
+            transactions: Vec::new(),
+            changes: vec![ch(4, Change::Modified, &[44])],
+        };
+        s.apply_ledger(3, &l3, b"").unwrap();
+        assert_eq!(s.tree_ledger().unwrap(), Some(3));
+        assert_eq!(next(2, 1, 9), Some((4, vec![4])));
+        assert_eq!(next(3, 1, 9), Some((4, vec![44])));
+        assert_eq!(next(2, 1, 4), None);
+        assert_eq!(next(1, 1, 9), Some((2, vec![2])));
+        for at in [1, 2, 3] {
+            for a in 0..6u8 {
+                let all: Vec<_> = s
+                    .objects_page(at, Some(&[a; 32]))
+                    .map(|o| o.unwrap())
+                    .collect();
+                assert_eq!(
+                    s.next_object_in(at, &[a; 32], &[0xFF; 32]).unwrap(),
+                    all.first().cloned(),
+                    "at {at} after {a}"
+                );
+            }
         }
     }
 
