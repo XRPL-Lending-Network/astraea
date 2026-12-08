@@ -116,6 +116,8 @@ pub type ReadLedgers<'a> = dyn Fn(&[u32]) -> Result<Vec<Ledger>, String> + 'a;
 type Holder = ([u8; 24], [u8; 20]);
 /// MPT holder: the account and the key of its MPToken object.
 pub type MptHolder = ([u8; 20], [u8; 32]);
+/// An object's key and its binary form.
+pub type KeyedObject = ([u8; 32], Vec<u8>);
 
 /// Key of an MPT holder version: issuance, account, ledger.
 fn holder_key(id: &[u8; 24], acc: &[u8; 20], sequence: u32) -> [u8; 48] {
@@ -1773,7 +1775,14 @@ impl StateStore {
                 from = Bound::Excluded(version_key(&key, u32::MAX).to_vec());
                 match self.get(&key, at) {
                     Ok(Some(d)) => return Some(Ok((key, d))),
-                    Ok(None) => {}
+                    // A key deleted by `at`: a run of them is work too, so the
+                    // request's deadline is checked here.
+                    Ok(None) => {
+                        if let Err(e) = crate::limits::check() {
+                            done = true;
+                            return Some(Err(e));
+                        }
+                    }
                     Err(e) => {
                         done = true;
                         return Some(Err(e));
@@ -1782,6 +1791,67 @@ impl StateStore {
             }
             None
         })
+    }
+
+    /// The first object with a key after `after` and before `before`, as of
+    /// ledger `at`.
+    ///
+    /// At the state tree's ledger only live keys are visited (the tree's `live`
+    /// keyspace, read from one snapshot), so a range where many objects came
+    /// and went costs nothing: the quality directories of a busy order book are
+    /// created and deleted all the time, and walking their versions took more
+    /// than a minute on mainnet. At other ledgers the versions are walked, with
+    /// the request's deadline checked on every key.
+    pub fn next_object_in(
+        &self,
+        at: u32,
+        after: &[u8; 32],
+        before: &[u8; 32],
+    ) -> Result<Option<KeyedObject>, String> {
+        use fjall::Readable as _;
+        use std::ops::Bound;
+        let snap = self.db.snapshot();
+        let tree = snap
+            .get(&self.meta, TREE)
+            .map_err(err)?
+            .and_then(|v| <[u8; 4]>::try_from(&v[..]).ok())
+            .map(u32::from_be_bytes);
+        if tree == Some(at) {
+            let range = (
+                Bound::Excluded(after.to_vec()),
+                Bound::Excluded(before.to_vec()),
+            );
+            let Some(g) = snap.range::<Vec<u8>, _>(&self.tree.live, range).next() else {
+                return Ok(None);
+            };
+            let (k, _) = g.into_inner().map_err(err)?;
+            let key: [u8; 32] = k[..].try_into().map_err(|_| "live key")?;
+            let g = snap
+                .range(&self.objects, version_key(&key, 0)..=version_key(&key, at))
+                .next_back()
+                .ok_or("live object missing from versions")?;
+            let (_, v) = g.into_inner().map_err(err)?;
+            return Ok(Some((key, v.to_vec())));
+        }
+        let end = version_key(before, 0).to_vec();
+        let mut from = version_key(after, u32::MAX).to_vec();
+        loop {
+            crate::limits::check()?;
+            let next = self
+                .objects
+                .range::<Vec<u8>, _>((Bound::Excluded(from), Bound::Excluded(end.clone())))
+                .next();
+            let Some(g) = next else {
+                return Ok(None);
+            };
+            let k = g.key().map_err(err)?;
+            let mut key = [0u8; 32];
+            key.copy_from_slice(&k[..32]);
+            from = version_key(&key, u32::MAX).to_vec();
+            if let Some(d) = self.get(&key, at)? {
+                return Ok(Some((key, d)));
+            }
+        }
     }
 
     /// Objects as of ledger `at` with keys strictly greater than `after`, in
@@ -2051,6 +2121,57 @@ mod tests {
         let only = s.account_tx(&[8; 20], 1, 10, true, 10, None).unwrap();
         assert_eq!(only.transactions.len(), 1);
         assert_eq!(only.transactions[0].at, pos(3, 1));
+    }
+
+    #[test]
+    fn next_object_in_a_range_skips_deleted_keys() {
+        use witness_core::shamap::{root, state_leaf_hash};
+        let dir = tempfile::tempdir().unwrap();
+        let s = StateStore::open(dir.path()).unwrap();
+        let leaves = |o: &[([u8; 32], Vec<u8>)]| -> Vec<([u8; 32], [u8; 32])> {
+            o.iter().map(|(k, v)| (*k, state_leaf_hash(v, k))).collect()
+        };
+        let objs: Vec<([u8; 32], Vec<u8>)> = (1..=5u8).map(|i| ([i; 32], vec![i])).collect();
+        s.load_snapshot(
+            1,
+            &header_with(1, root(&leaves(&objs))),
+            objs.clone().into_iter().map(Ok),
+        )
+        .unwrap();
+        s.build_tree().unwrap();
+        // Ledger 2 deletes 2 and 3.
+        let after: Vec<_> = objs
+            .iter()
+            .filter(|(k, _)| k[0] != 2 && k[0] != 3)
+            .cloned()
+            .collect();
+        let l2 = Ledger {
+            header: header_with(2, root(&leaves(&after))),
+            transactions: Vec::new(),
+            changes: vec![ch(2, Change::Deleted, b""), ch(3, Change::Deleted, b"")],
+        };
+        s.apply_ledger(2, &l2, b"").unwrap();
+        assert_eq!(s.tree_ledger().unwrap(), Some(2));
+        let next = |at: u32, a: u8, b: u8| {
+            s.next_object_in(at, &[a; 32], &[b; 32])
+                .unwrap()
+                .map(|(k, d)| (k[0], d))
+        };
+        // At the tree's ledger, from the live keys.
+        assert_eq!(next(2, 1, 9), Some((4, vec![4])));
+        assert_eq!(next(2, 1, 4), None);
+        assert_eq!(next(2, 0, 9), Some((1, vec![1])));
+        // At an earlier ledger, from the versions.
+        assert_eq!(next(1, 1, 9), Some((2, vec![2])));
+        assert_eq!(next(1, 3, 4), None);
+        // The same answers as the full walk.
+        for at in [1, 2] {
+            let all: Vec<u8> = s
+                .objects_page(at, Some(&[1; 32]))
+                .map(|o| o.unwrap().0[0])
+                .collect();
+            assert_eq!(next(at, 1, 0xFF).map(|o| o.0), all.first().copied());
+        }
     }
 
     /// A header with a sequence and AccountHash.

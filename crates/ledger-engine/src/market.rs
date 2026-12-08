@@ -558,13 +558,13 @@ impl Engine {
         let mut tip = base;
         while keys.len() < limit as usize {
             crate::limits::check_rpc()?;
-            let Some(item) = self.state.objects_page(seq, Some(&tip)).next() else {
+            let Some((root, data)) = self
+                .state
+                .next_object_in(seq, &tip, &end)
+                .map_err(internal)?
+            else {
                 break;
             };
-            let (root, data) = item.map_err(internal)?;
-            if root >= end {
-                break;
-            }
             tip = root;
             let mut page = (root, data);
             while keys.len() < limit as usize {
