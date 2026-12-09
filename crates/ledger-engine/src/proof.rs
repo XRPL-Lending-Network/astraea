@@ -393,9 +393,13 @@ impl Engine {
             || p.get("ledger_hash").is_some_and(|v| !v.is_null());
         let t = if earlier {
             let seq = self.resolve_state(p)?;
-            self.state
-                .state_path_at(&key, seq)
-                .map_err(|e| err("noEvidence", 5002, e))?
+            self.state.state_path_at(&key, seq).map_err(|e| {
+                if e == crate::limits::EXCEEDED {
+                    crate::limits::exceeded()
+                } else {
+                    err("noEvidence", 5002, e)
+                }
+            })?
         } else {
             let t = self.state.tree_path(&key).map_err(internal)?;
             self.wait_confirmed(t.ledger)?;

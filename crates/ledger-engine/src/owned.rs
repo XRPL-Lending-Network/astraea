@@ -326,6 +326,7 @@ impl Engine {
         let (keys, next_cursor) = self.dir_walk(&root, seq, limit, marker, hint)?;
         let objects = self.state.get_many(&keys, seq).map_err(internal)?;
         for (key, data) in keys.iter().zip(objects) {
+            crate::limits::check_rpc()?;
             let data = data.ok_or_else(|| corrupt(key, "object from the directory is missing"))?;
             visit(key, &data)?;
         }

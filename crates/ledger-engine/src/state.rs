@@ -50,6 +50,12 @@ const LAST: &[u8] = b"last_ledger";
 const INDEXED: &[u8] = b"indexed_ledger";
 /// Ledger the state tree corresponds to.
 const TREE: &[u8] = b"tree_ledger";
+/// Block cache of the state database. fjall's default is 32 MiB: on mainnet
+/// nearly every read then copies a block from the page cache and checks its
+/// hash again, and walking a large owner directory (gateway_balances of a big
+/// issuer) took four times as long as in Clio. The cache fills only as blocks
+/// are read.
+const STATE_CACHE: u64 = 2 << 30;
 /// First ledger with a full set of tree levels: paths at earlier ledgers
 /// cannot be rebuilt.
 const LEVELS_FROM: &[u8] = b"levels_from";
@@ -251,7 +257,10 @@ impl std::fmt::Debug for StateStore {
 
 impl StateStore {
     pub fn open(dir: &std::path::Path) -> Result<StateStore, String> {
-        let db = Database::builder(dir).open().map_err(err)?;
+        let db = Database::builder(dir)
+            .cache_size(STATE_CACHE)
+            .open()
+            .map_err(err)?;
         let objects = db
             .keyspace("objects", KeyspaceCreateOptions::default)
             .map_err(err)?;
@@ -802,7 +811,10 @@ impl StateStore {
         'scan: loop {
             // The key being read, its version as of `at` so far, versions seen.
             let mut cur: Option<([u8; 32], Option<fjall::UserValue>, usize)> = None;
-            for g in snap.range(&self.objects, (from, end)) {
+            for (n, g) in snap.range(&self.objects, (from, end)).enumerate() {
+                if n % 1024 == 0 {
+                    crate::limits::check()?;
+                }
                 let (k, v) = g.into_inner().map_err(err)?;
                 let (k, seq): ([u8; 32], [u8; 4]) = (
                     k[..32].try_into().map_err(|_| "object key")?,
@@ -1572,7 +1584,15 @@ impl StateStore {
                 out.push((a, k));
             }
         };
-        for g in self.mpt_holders.range::<Vec<u8>, _>((start, end)) {
+        for (n, g) in self
+            .mpt_holders
+            .range::<Vec<u8>, _>((start, end))
+            .enumerate()
+        {
+            // Holders that left are walked too: the request's deadline holds.
+            if n % 1024 == 0 {
+                crate::limits::check()?;
+            }
             let (k, v) = g.into_inner().map_err(err)?;
             let mut acc = [0u8; 20];
             acc.copy_from_slice(&k[24..44]);
@@ -1712,13 +1732,30 @@ impl StateStore {
         const PER_THREAD: usize = 32;
         const THREADS: usize = 6;
         if keys.len() <= PER_THREAD {
-            return keys.iter().map(|k| self.get(k, at)).collect();
+            return keys
+                .iter()
+                .map(|k| {
+                    crate::limits::check()?;
+                    self.get(k, at)
+                })
+                .collect();
         }
         let chunk = keys.len().div_ceil(THREADS).max(PER_THREAD);
+        // The readers work for the request: they keep to its deadline.
+        let deadline = crate::limits::current();
+        let read = move |c: &[[u8; 32]]| {
+            let _d = crate::limits::start_at(deadline);
+            c.iter()
+                .map(|k| {
+                    crate::limits::check()?;
+                    self.get(k, at)
+                })
+                .collect::<Vec<_>>()
+        };
         std::thread::scope(|s| {
             let parts: Vec<_> = keys
                 .chunks(chunk)
-                .map(|c| s.spawn(move || c.iter().map(|k| self.get(k, at)).collect::<Vec<_>>()))
+                .map(|c| s.spawn(move || read(c)))
                 .collect();
             let mut out = Vec::with_capacity(keys.len());
             for p in parts {
@@ -2038,6 +2075,20 @@ mod tests {
             assert_eq!(s.get_many(&many, at).unwrap(), one);
         }
         assert!(s.get_many(&many, 99).is_err());
+        // Past the request's deadline a batch read stops, on its reader
+        // threads too, and says why.
+        {
+            let _d = crate::limits::start(std::time::Duration::ZERO);
+            assert_eq!(s.get_many(&many, 101).unwrap_err(), crate::limits::EXCEEDED);
+            assert_eq!(
+                s.get_many(&many[..3], 101).unwrap_err(),
+                crate::limits::EXCEEDED
+            );
+        }
+        assert!(
+            s.get_many(&many, 101).is_ok(),
+            "the deadline ends with its guard"
+        );
 
         let at = |n| -> Vec<(u8, Vec<u8>)> {
             s.objects_at(n)
