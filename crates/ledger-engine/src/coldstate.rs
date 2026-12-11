@@ -34,7 +34,8 @@
 //! The served range is from the base ledger to `last`. Building it is a single pass
 //! over the cold patches; pairs of key and ledger are held per bucket in memory and
 //! written to temporary files past `spill_after` pairs, then each bucket is sorted
-//! on its own, so memory stays bounded and the result does not depend on the
+//! on its own, split further by key bytes while it holds more than `spill_after`
+//! pairs, so memory stays bounded and the result does not depend on the
 //! threshold.
 
 use std::collections::BTreeMap;
@@ -120,70 +121,173 @@ impl Out {
     }
 }
 
-/// Writes one bucket from its pairs, sorted and without duplicates. Returns
-/// keys, versions and the file's sha256.
-fn write_bucket(path: &Path, pairs: &[(Hash, u32)]) -> Res<(u64, u64, String)> {
-    let mut out = Out::create(path)?;
-    out.put(MAGIC)?;
-    let mut dir: Vec<BlockRef> = Vec::new();
-    let mut block = Vec::with_capacity(BLOCK * 2);
-    let mut block_first: Option<Hash> = None;
-    let mut keys = 0u64;
-    let mut flush = |out: &mut Out, block: &mut Vec<u8>, first: &mut Option<Hash>| -> Res<()> {
-        let Some(k) = first.take() else {
+/// A bucket file being written from its pairs, which arrive sorted and
+/// without duplicates, in runs that never split a key.
+struct BucketWriter {
+    out: Out,
+    dir: Vec<BlockRef>,
+    block: Vec<u8>,
+    block_first: Option<Hash>,
+    keys: u64,
+    versions: u64,
+}
+
+impl BucketWriter {
+    fn create(path: &Path) -> Res<BucketWriter> {
+        let mut out = Out::create(path)?;
+        out.put(MAGIC)?;
+        Ok(BucketWriter {
+            out,
+            dir: Vec::new(),
+            block: Vec::with_capacity(BLOCK * 2),
+            block_first: None,
+            keys: 0,
+            versions: 0,
+        })
+    }
+
+    fn flush(&mut self) -> Res<()> {
+        let Some(k) = self.block_first.take() else {
             return Ok(());
         };
-        let z = zstd::bulk::compress(block, 3).map_err(io)?;
-        dir.push(BlockRef {
+        let z = zstd::bulk::compress(&self.block, 3).map_err(io)?;
+        self.dir.push(BlockRef {
             first: k,
-            off: out.len,
+            off: self.out.len,
             len: z.len() as u32,
-            raw: block.len() as u32,
+            raw: self.block.len() as u32,
             sha: Sha256::digest(&z).into(),
         });
-        out.put(&z)?;
-        block.clear();
+        self.out.put(&z)?;
+        self.block.clear();
         Ok(())
+    }
+
+    /// Adds a sorted run of pairs; a key's pairs are all in one run.
+    fn add(&mut self, pairs: &[(Hash, u32)]) -> Res<()> {
+        let mut i = 0;
+        while i < pairs.len() {
+            let key = pairs[i].0;
+            let mut j = i;
+            while j < pairs.len() && pairs[j].0 == key {
+                j += 1;
+            }
+            if self.block_first.is_none() {
+                self.block_first = Some(key);
+            }
+            self.block.extend_from_slice(&key);
+            varint::put(&mut self.block, (j - i) as u64);
+            let mut prev = 0u32;
+            for p in &pairs[i..j] {
+                varint::put(&mut self.block, u64::from(p.1 - prev));
+                prev = p.1;
+            }
+            self.keys += 1;
+            if self.block.len() >= BLOCK {
+                self.flush()?;
+            }
+            i = j;
+        }
+        self.versions += pairs.len() as u64;
+        Ok(())
+    }
+
+    /// Writes the directory and footer. Returns keys, versions and the file's
+    /// sha256.
+    fn finish(mut self) -> Res<(u64, u64, String)> {
+        self.flush()?;
+        let dir_at = self.out.len;
+        let mut table = Vec::with_capacity(self.dir.len() * DIR_ENTRY);
+        for b in &self.dir {
+            table.extend_from_slice(&b.first);
+            table.extend_from_slice(&b.off.to_le_bytes());
+            table.extend_from_slice(&b.len.to_le_bytes());
+            table.extend_from_slice(&b.raw.to_le_bytes());
+            table.extend_from_slice(&b.sha);
+        }
+        self.out.put(&table)?;
+        self.out.put(&(self.dir.len() as u32).to_le_bytes())?;
+        self.out.put(&dir_at.to_le_bytes())?;
+        self.out.put(&Sha256::digest(&table))?;
+        self.out.put(MAGIC)?;
+        Ok((self.keys, self.versions, self.out.finish()?))
+    }
+}
+
+/// Size of a pair in a spill file: the key and the ledger (little-endian).
+const PAIR: u64 = 36;
+
+/// Appends pairs to a spill file.
+fn spill_pairs(w: &mut impl Write, pairs: &[(Hash, u32)]) -> Res<()> {
+    for (k, s) in pairs {
+        w.write_all(k).map_err(io)?;
+        w.write_all(&s.to_le_bytes()).map_err(io)?;
+    }
+    Ok(())
+}
+
+/// Sorts the pairs of a spill file, whose keys all share their first `depth`
+/// bytes, into `w`, holding at most about `cap` pairs in memory: a file
+/// larger than that is split by the next key byte into 256 files, each
+/// sorted in turn, which keeps the order. A single key with more than `cap`
+/// pairs is still read whole (at most one pair per ledger). The file is
+/// removed once read.
+fn sort_spill(w: &mut BucketWriter, path: &Path, depth: usize, cap: usize) -> Res<()> {
+    let n = fs::metadata(path).map_err(io)?.len() / PAIR;
+    let mut r = BufReader::with_capacity(1 << 20, File::open(path).map_err(io)?);
+    let mut rec = [0u8; PAIR as usize];
+    let mut next = |r: &mut BufReader<File>| -> Res<Option<(Hash, u32)>> {
+        match r.read_exact(&mut rec) {
+            Ok(()) => {
+                let mut k = [0u8; 32];
+                k.copy_from_slice(&rec[..32]);
+                Ok(Some((
+                    k,
+                    u32::from_le_bytes([rec[32], rec[33], rec[34], rec[35]]),
+                )))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+            Err(e) => Err(io(e)),
+        }
     };
-    let mut i = 0;
-    while i < pairs.len() {
-        let key = pairs[i].0;
-        let mut j = i;
-        while j < pairs.len() && pairs[j].0 == key {
-            j += 1;
+    if n as usize <= cap || depth >= 32 {
+        let mut pairs = Vec::with_capacity(n as usize);
+        while let Some(p) = next(&mut r)? {
+            pairs.push(p);
         }
-        if block_first.is_none() {
-            block_first = Some(key);
-        }
-        block.extend_from_slice(&key);
-        varint::put(&mut block, (j - i) as u64);
-        let mut prev = 0u32;
-        for p in &pairs[i..j] {
-            varint::put(&mut block, u64::from(p.1 - prev));
-            prev = p.1;
-        }
-        keys += 1;
-        if block.len() >= BLOCK {
-            flush(&mut out, &mut block, &mut block_first)?;
-        }
-        i = j;
+        drop(r);
+        fs::remove_file(path).map_err(io)?;
+        pairs.sort_unstable();
+        pairs.dedup();
+        return w.add(&pairs);
     }
-    flush(&mut out, &mut block, &mut block_first)?;
-    let dir_at = out.len;
-    let mut table = Vec::with_capacity(dir.len() * DIR_ENTRY);
-    for b in &dir {
-        table.extend_from_slice(&b.first);
-        table.extend_from_slice(&b.off.to_le_bytes());
-        table.extend_from_slice(&b.len.to_le_bytes());
-        table.extend_from_slice(&b.raw.to_le_bytes());
-        table.extend_from_slice(&b.sha);
+    let part = |b: usize| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(format!("-{b:02x}"));
+        std::path::PathBuf::from(name)
+    };
+    let mut parts: Vec<Option<BufWriter<File>>> = (0..BUCKETS).map(|_| None).collect();
+    while let Some(p) = next(&mut r)? {
+        let b = usize::from(p.0[depth]);
+        if parts[b].is_none() {
+            let f = File::create(part(b)).map_err(io)?;
+            parts[b] = Some(BufWriter::with_capacity(1 << 16, f));
+        }
+        spill_pairs(parts[b].as_mut().ok_or("spill part")?, &[p])?;
     }
-    out.put(&table)?;
-    out.put(&(dir.len() as u32).to_le_bytes())?;
-    out.put(&dir_at.to_le_bytes())?;
-    out.put(&Sha256::digest(&table))?;
-    out.put(MAGIC)?;
-    Ok((keys, pairs.len() as u64, out.finish()?))
+    drop(r);
+    for w in parts.iter_mut().flatten() {
+        w.flush().map_err(io)?;
+    }
+    let made: Vec<bool> = parts.iter().map(Option::is_some).collect();
+    drop(parts);
+    fs::remove_file(path).map_err(io)?;
+    for (b, made) in made.into_iter().enumerate() {
+        if made {
+            sort_spill(w, &part(b), depth + 1, cap)?;
+        }
+    }
+    Ok(())
 }
 
 /// Builds the index of `b` into `dir` and returns its manifest.
@@ -230,10 +334,8 @@ pub fn build(dir: &Path, b: &Build<'_>) -> Res<Value> {
                     spills[n] = Some(BufWriter::new(f));
                 }
                 let w = spills[n].as_mut().ok_or("spill file")?;
-                for (k, s) in pairs.drain(..) {
-                    w.write_all(&k).map_err(io)?;
-                    w.write_all(&s.to_le_bytes()).map_err(io)?;
-                }
+                spill_pairs(w, pairs)?;
+                pairs.clear();
             }
             Ok(())
         };
@@ -266,32 +368,30 @@ pub fn build(dir: &Path, b: &Build<'_>) -> Res<Value> {
         w.flush().map_err(io)?;
     }
     drop(spills);
+    // Each bucket is sorted on its own, through its spill file, with no more
+    // than about `spill_after` pairs in memory: on mainnet a few buckets hold
+    // 30 GB of pairs, and sorting one whole ran out of memory.
     let mut buckets = Vec::with_capacity(BUCKETS);
     for (n, mine) in held.iter_mut().enumerate() {
-        let mut pairs = Vec::new();
         let sp = tmp.join(format!("{n:02x}"));
-        if sp.exists() {
-            let mut r = BufReader::new(File::open(&sp).map_err(io)?);
-            let mut rec = [0u8; 36];
-            loop {
-                match r.read_exact(&mut rec) {
-                    Ok(()) => {
-                        let mut k = [0u8; 32];
-                        k.copy_from_slice(&rec[..32]);
-                        let s = u32::from_le_bytes([rec[32], rec[33], rec[34], rec[35]]);
-                        pairs.push((k, s));
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                    Err(e) => return Err(io(e)),
-                }
-            }
-            fs::remove_file(&sp).map_err(io)?;
+        let mine = std::mem::take(mine);
+        if !mine.is_empty() {
+            let f = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&sp)
+                .map_err(io)?;
+            let mut w = BufWriter::new(f);
+            spill_pairs(&mut w, &mine)?;
+            w.flush().map_err(io)?;
         }
-        pairs.append(mine);
-        pairs.sort_unstable();
-        pairs.dedup();
+        drop(mine);
         let name = bucket_name(n);
-        let (keys, versions, sha) = write_bucket(&dir.join(&name), &pairs)?;
+        let mut w = BucketWriter::create(&dir.join(&name))?;
+        if sp.exists() {
+            sort_spill(&mut w, &sp, 1, spill_after)?;
+        }
+        let (keys, versions, sha) = w.finish()?;
         buckets.push(json!({"file": name, "keys": keys, "versions": versions, "sha256": sha}));
     }
     fs::remove_dir(&tmp).map_err(io)?;
