@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.6.7
+
+Fixes from running 0.6.6 on mainnet: requests that ran past their limit, a state cache that was too small, and a version index build that ran out of memory.
+
+- `book_offers` for the RLUSD/XRP book kept a worker at 100% CPU for 94 s and then answered `tooBusy`. A busy book leaves a long trail of quality directories that were created and deleted again, and the walk went through all of them, checking the request's limit only between directories. At the state tree's ledger it now reads only the live keys; at other ledgers it checks the limit on every key, and from the state snapshot on it reads the versions in one forward pass instead of a seek per key. A `ledger_data` page checks the limit while skipping deleted keys too.
+- The state database had fjall's default block cache of 32 MiB, so nearly every read copied a block from the page cache and checked it again. It now has 2 GiB. `gateway_balances` and `account_currencies` of the RLUSD issuer took 4.2 s, close to the 5 s limit of the public door; they take 0.8 s now (Clio 1.0 s). The server's own memory grows by about as much as the cache holds.
+- Reads of a large owner directory, the walk over owned objects, `mpt_holders` and the object scan behind proofs now check the request's limit; an exceeded limit in a proof is `tooBusy`, not `noEvidence`.
+- `serde_json` 1.0.157 for RUSTSEC-2026-0649, -0650 and -0659; `cargo deny check` is clean with an empty ignore list.
+- `astraea-state history-state-index` sorted each bucket whole in memory. Two mainnet buckets hold 30 GB of pairs each, and the build was killed past its 40 GB limit. A bucket larger than `--spill-after` pairs is now split by the next key byte and sorted in parts; the index is the same byte for byte. The build also gives back the memory of pairs it has written to disk and keeps 256 MiB of cold blocks instead of 4 GiB, since it reads each block once.
+- The Clio check stopped with `KeyError` on a ledger with an AMM pool that has XRP on one side.
+
+The full Clio check against public Clio on mainnet after these changes: 807 answers the same, 4 known differences, none else.
+
 ## 0.6.6
 
 0.6.5 was not released on its own: everything below, including the changes deployed and pushed under that number, is part of 0.6.6.

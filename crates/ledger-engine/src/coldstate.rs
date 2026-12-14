@@ -335,7 +335,9 @@ pub fn build(dir: &Path, b: &Build<'_>) -> Res<Value> {
                 }
                 let w = spills[n].as_mut().ok_or("spill file")?;
                 spill_pairs(w, pairs)?;
-                pairs.clear();
+                // Give the memory back: a cleared vector keeps its capacity,
+                // and across spills every bucket would keep its largest run.
+                *pairs = Vec::new();
             }
             Ok(())
         };
@@ -701,6 +703,9 @@ pub fn verify(dir: &Path) -> Res<()> {
     Ok(())
 }
 
+/// Bytes of cold blocks `build_from_dirs` keeps prepared.
+const BUILD_COLD_CACHE: usize = 256 << 20;
+
 /// The command-line entry: builds from a cold directory into `out` with the
 /// given base state. Same result as `build`.
 pub fn build_from_dirs(
@@ -711,7 +716,10 @@ pub fn build_from_dirs(
     base: Vec<(Hash, Vec<u8>)>,
     spill_after: usize,
 ) -> Res<Value> {
-    let cold = Cold::open(cold_dir)?;
+    // The build reads every ledger once, in order, so a block is not read
+    // again once the next one starts: a small cache does, and the default
+    // would hold gigabytes beside the pairs.
+    let cold = Cold::open(cold_dir)?.with_cache_budget(BUILD_COLD_CACHE);
     build(
         out,
         &Build {
