@@ -4,7 +4,7 @@
 
 Astraea is a history server for the XRP Ledger. It speaks the same JSON-RPC and WebSocket API as [Clio](https://github.com/XRPLF/clio), so an existing client can point at it without changes. It stores the whole public history, back to ledger 32571, in a compact format of its own. It can also hand you a package of evidence for any ledger, transaction or state object, which you can check on your own machine without trusting Astraea or any node.
 
-Version 0.5 is the first stable release. Astraea answers everything Clio answers, over the full history.
+Version 0.7 answers every public method Clio 2.8 serves, over the full history, and reads the ledgers of xrpld 3.5.0. With a version index over the cold history, state methods answer at any ledger back to 32571 as well, not only from the state snapshot on.
 
 ## Documentation
 
@@ -25,7 +25,7 @@ curl -s https://astraea.xrpl-lending.network/ \
   -d '{"method":"server_info","params":[{}]}'
 ```
 
-It is free and needs no key. Requests to submit or sign transactions are not accepted.
+It is free and needs no key. Requests to submit or sign transactions are not accepted. State queries for ledgers before the state snapshot answer `lgrNotFound` here: reading them decompresses cold blocks, which is too heavy to offer anonymous clients for now. Run a server of your own for those.
 
 ### Limits
 
@@ -88,9 +88,9 @@ Clio keeps history in a database server. Astraea keeps it in files, in a codec b
 
 Clio-compatible methods, answered from Astraea's own data:
 
-`server_info`, `ping`, `ledger`, `tx` (by hash or CTID), `account_tx`, `account_info`, `account_lines`, `account_objects`, `account_offers`, `ledger_entry`, `ledger_data`, `mpt_holders`, `account_mptoken_issuances`, `account_mptokens`, `vault_info`, `account_nfts`, `nft_buy_offers`, `nft_sell_offers`, `nft_info`, `nft_history`, `nfts_by_issuer`, `book_changes`, `feature`, and WebSocket `subscribe` for the `ledger`, `transactions`, `book_changes`, `validations` and `manifests` streams and for accounts.
+`server_info`, `ping`, `random`, `ledger`, `ledger_index`, `tx` (by hash or CTID), `transaction_entry`, `account_tx`, `account_info`, `account_lines`, `account_objects`, `account_offers`, `account_currencies`, `account_channels`, `gateway_balances`, `noripple_check`, `deposit_authorized`, `ledger_entry`, `ledger_data`, `book_offers`, `amm_info`, `get_aggregate_price`, `mpt_holders`, `account_mptoken_issuances`, `account_mptokens`, `vault_info`, `account_nfts`, `nft_buy_offers`, `nft_sell_offers`, `nft_info`, `nft_history`, `nfts_by_issuer`, `book_changes`, `feature`, and WebSocket `subscribe` for the `ledger`, `transactions`, `book_changes`, `validations` and `manifests` streams and for accounts.
 
-Methods that Clio forwards to a node (`fee`, `server_state`, `ledger_current`, `server_definitions`, and read-only queries against the open ledger) are forwarded the same way. `submit` and `simulate` can be forwarded for your own services with `--forward-submissions`: they are off by default, never available on a public listener, and Astraea never signs on a client's behalf.
+Methods that Clio forwards to a node (`fee`, `server_state`, `ledger_current`, `ledger_closed`, `channel_verify`, `server_definitions`, and read-only queries against the open ledger) are forwarded the same way. `submit` and `simulate` can be forwarded for your own services with `--forward-submissions`: they are off by default, never available on a public listener, and Astraea never signs on a client's behalf.
 
 `GET /health` answers 200 while the latest ledger is at most 60 seconds old, for a load balancer or a monitor.
 
@@ -146,7 +146,7 @@ Running a node of your own is covered in [docs/running.md](docs/running.md). The
 
 ## Status and plans
 
-Version 0.1 covered what a Clio replacement needs plus proofs; 0.2 extended proofs to all of history; 0.3 completed Clio's surface and added what a public server needs; 0.4 made the history smaller and removed research code that was never part of the server; 0.5 added separate listeners for public clients and is the first stable release; 0.5.5 answers state queries on older ledgers from a version index, charges public clients for the handling time they use, and comes with a documentation site and a public endpoint; 0.6 serves vaults, loan brokers and loans, MPT issuances and holdings, Batch transactions and `feature` as Clio does, and keeps loading when xrpld adds fields this build does not know. What comes next is in [ROADMAP.md](ROADMAP.md).
+Version 0.1 covered what a Clio replacement needs plus proofs; 0.2 extended proofs to all of history; 0.3 completed Clio's surface and added what a public server needs; 0.4 made the history smaller and removed research code that was never part of the server; 0.5 added separate listeners for public clients and is the first stable release; 0.5.5 answers state queries on older ledgers from a version index, charges public clients for the handling time they use, and comes with a documentation site and a public endpoint; 0.6 serves vaults, loan brokers and loans, MPT issuances and holdings, Batch transactions and `feature` as Clio does, and keeps loading when xrpld adds fields this build does not know; 0.6.6 adds the last thirteen methods of Clio 2.8 and reads xrpld 3.5.0; 0.6.7 fixes what running it on mainnet showed. 0.7 closes the line: the version index over the whole mainnet history is built (ledgers 32571 to 107874182, 106 GB, 14 hours on one host with 16 GB of memory), so state can be asked at any ledger since 2013. What comes next is in [ROADMAP.md](ROADMAP.md).
 
 ### Full history
 

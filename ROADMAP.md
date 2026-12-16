@@ -49,10 +49,25 @@ Released. The first stable release, and the point where the repository opens to 
 - `GET /health` for load balancers and monitors.
 - Repeated `account_tx` pages that no longer evict their own blocks, and markers past the last ledger refused instead of read as the end of history.
 
+## 0.6: vaults, lending and all of Clio 2.8
+
+Released.
+
+- Vaults, loan brokers and loans (XLS-65, XLS-66), MPT issuances and holdings, Batch transactions and `feature`, answered as Clio 2.8 answers them.
+- The last thirteen methods of Clio 2.8, among them `book_offers`, `amm_info`, `gateway_balances` and `get_aggregate_price`, with a port of xrpld's `Number` and `STAmount` arithmetic.
+- The binary format and amendments of xrpld 3.5.0, and a loader that keeps going when a newer xrpld adds fields it does not know.
+- A Clio check run with one command, which compares every method with Clio request by request.
+
+## 0.7: state at any ledger
+
+Released.
+
+- A version index over the cold history answers state methods at any ledger back to 32571, on your own listeners. On mainnet it covers ledgers 32571 to 107874182 and takes 106 GB; it was built in 14 hours with 16 GB of memory.
+- A public endpoint behind a tunnel that terminates TLS, with the full history.
+
 ## Next
 
-- A public endpoint behind a tunnel that terminates TLS, with an edge cache keyed on the request body.
-- State at any historical ledger, not only from the snapshot onward. In progress: the state patches of the cold history are being checked against every ledger's state root.
+- Old state on public listeners, once reading it costs little enough to offer anonymous clients.
 - Reading deep pages of old history at least as fast as Clio.
 - Public benchmarks against Clio and the XRPLA archive: disk, memory, latency.
 - Packaging: container images, a systemd example, and a release pipeline with reproducible binaries.

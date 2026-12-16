@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.7.0
+
+0.7.0 closes the 0.6 line. The code is that of 0.6.7; what is new is that the version index over the whole mainnet history has been built and checked, so a server can answer state at any ledger back to 32571.
+
+- The index over mainnet covers ledgers 32571 to 107874182 and takes 106 GB in 256 buckets. `astraea-state history-state-index` built it in 14 hours on the host that runs the public endpoint, with its memory held under 16 GB, beside the running server, and its own check of every file it wrote passed in 79 s. `astraea-ingest --old-state` serves it on your own listeners; public listeners still answer `lgrNotFound` before the state snapshot.
+- Run a long build like this one as a systemd scope (`systemd-run --scope`), not as a transient service: an unattended upgrade restarts services whose libraries changed, and a restarted build starts over.
+- The README and the roadmap describe 0.6 and 0.7: every public method of Clio 2.8, xrpld 3.5.0, and state at any ledger.
+
+Compared with Clio 2.8 on mainnet, the full Clio check after 0.6.7: 807 answers the same, 4 known differences, none else.
+
 ## 0.6.7
 
 Fixes from running 0.6.6 on mainnet: requests that ran past their limit, a state cache that was too small, and a version index build that ran out of memory.
