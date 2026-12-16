@@ -10,9 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{Map, Value, json};
 
 use crate::api::{Engine, Res, account_field, as_bool, internal, invalid_params, keylet, rpc_err};
-use crate::bookchanges::{Amount, IOU_ZERO, Iou, iou_add, less, parse_iou};
+use crate::bookchanges::{Amount, IOU_ZERO, Iou, iou, iou_add, less, parse_iou};
 use crate::owned::{corrupt, u32_field};
 use crate::xrpl_json::{self, iou_text};
+use witness_core::stobject;
 
 const LSF_LOW_NO_RIPPLE: u64 = 0x0010_0000;
 const LSF_HIGH_NO_RIPPLE: u64 = 0x0020_0000;
@@ -23,8 +24,13 @@ const ASF_DEFAULT_RIPPLE: u32 = 8;
 const TF_SET_NO_RIPPLE: u32 = 0x0002_0000;
 const TF_CLEAR_NO_RIPPLE: u32 = 0x0004_0000;
 
-/// What to do with each object of the owner directory: its key and JSON.
-type ObjectVisit<'a> = dyn FnMut(&[u8; 32], &Map<String, Value>) -> Res<()> + 'a;
+/// What to do with each object of the owner directory: its key and the
+/// object as stored.
+type ObjectVisit<'a> = dyn FnMut(&[u8; 32], &[u8]) -> Res<()> + 'a;
+
+/// LedgerEntryType of a trust line and of an escrow.
+const LT_RIPPLE_STATE: u16 = 0x0072;
+const LT_ESCROW: u16 = 0x0075;
 
 /// noripple_check's limit: default and range.
 const NORIPPLE_LIMIT_DEFAULT: u32 = 300;
@@ -54,7 +60,78 @@ struct Line {
     flags: u64,
 }
 
+/// An issued amount as stored (48 bytes): the amount, currency and issuer.
+fn raw_iou(v: &[u8]) -> Option<(Iou, &[u8], [u8; 20])> {
+    if v.len() != 48 || v[0] & 0x80 == 0 {
+        return None;
+    }
+    let x = u64::from_be_bytes(v[..8].try_into().ok()?);
+    let neg = x & 0x4000_0000_0000_0000 == 0;
+    let m = x & ((1 << 54) - 1);
+    let e = ((x >> 54) & 0xFF) as i32 - 97;
+    // As the text form read back: zero has no sign.
+    let amount = if m == 0 {
+        IOU_ZERO
+    } else {
+        iou(neg, u128::from(m), e)?
+    };
+    Some((amount, &v[8..28], v[28..48].try_into().ok()?))
+}
+
+/// The object's LedgerEntryType, read from its first fields.
+fn entry_type(data: &[u8]) -> Option<u16> {
+    // A state object starts with LedgerEntryType (UInt16, field 1).
+    match data {
+        [0x11, a, b, ..] => Some(u16::from_be_bytes([*a, *b])),
+        _ => None,
+    }
+}
+
 impl Line {
+    /// A `RippleState` as stored, without going through JSON: a large
+    /// issuer has a hundred thousand of them.
+    fn from_raw(key: &[u8; 32], data: &[u8]) -> Res<Line> {
+        use witness_core::stobject::types;
+        let broken = |f: &str| corrupt(key, &format!("trust line without a valid {f}"));
+        let (mut balance, mut low, mut high, mut flags) = (None, None, None, 0u64);
+        for f in stobject::fields(data).map_err(|e| corrupt(key, &e.to_string()))? {
+            match (f.id.type_code, f.id.field_code) {
+                (types::UINT32, 2) => {
+                    flags = u64::from(u32::from_be_bytes(
+                        f.value.try_into().map_err(|_| broken("Flags"))?,
+                    ));
+                }
+                (types::AMOUNT, 2) => {
+                    balance = Some(raw_iou(f.value).ok_or_else(|| broken("Balance"))?)
+                }
+                (types::AMOUNT, 6) => {
+                    low = Some(raw_iou(f.value).ok_or_else(|| broken("LowLimit"))?)
+                }
+                (types::AMOUNT, 7) => {
+                    high = Some(raw_iou(f.value).ok_or_else(|| broken("HighLimit"))?)
+                }
+                _ => {}
+            }
+        }
+        let (balance, currency, _) = balance.ok_or_else(|| broken("Balance"))?;
+        let side = |s: Option<(Iou, &[u8], [u8; 20])>, f: &str| -> Res<Side> {
+            let (limit, _, issuer) = s.ok_or_else(|| broken(f))?;
+            Ok(Side {
+                issuer,
+                limit,
+                value: text(limit),
+            })
+        };
+        Ok(Line {
+            currency: xrpl_json::currency(currency),
+            balance,
+            low: side(low, "LowLimit")?,
+            high: side(high, "HighLimit")?,
+            flags,
+        })
+    }
+
+    #[cfg(test)]
     fn read(key: &[u8; 32], node: &Map<String, Value>) -> Res<Line> {
         let broken = |f: &str| corrupt(key, &format!("trust line without a valid {f}"));
         let amount = |f: &str| -> Res<(Iou, &Map<String, Value>)> {
@@ -151,12 +228,9 @@ impl Engine {
         Ok((account, seq, h.hash()))
     }
 
-    /// Every trust line the account has, in directory order.
+    /// Every object of the account's owner directory, in directory order.
     fn each_line(&self, account: &[u8; 20], seq: u32, visit: &mut ObjectVisit<'_>) -> Res<()> {
-        self.owned(account, seq, u32::MAX, None, false, &mut |k, d| {
-            let node = xrpl_json::ledger_entry(k, d).map_err(internal)?;
-            visit(k, &node)
-        })?;
+        self.owned(account, seq, u32::MAX, None, false, visit)?;
         Ok(())
     }
 
@@ -166,11 +240,11 @@ impl Engine {
     pub(crate) fn account_currencies(&self, p: &Map<String, Value>) -> Res<Map<String, Value>> {
         let (account, seq, hash) = self.line_owner(p, "account")?;
         let (mut receive, mut send) = (BTreeSet::new(), BTreeSet::new());
-        self.each_line(&account, seq, &mut |k, node| {
-            if node.get("LedgerEntryType").and_then(Value::as_str) != Some("RippleState") {
+        self.each_line(&account, seq, &mut |k, data| {
+            if entry_type(data) != Some(LT_RIPPLE_STATE) {
                 return Ok(());
             }
-            let l = Line::read(k, node)?;
+            let l = Line::from_raw(k, data)?;
             let lowest = l.low.issuer == account;
             let balance = if lowest { l.balance } else { negate(l.balance) };
             let (mine, peer) = if lowest {
@@ -210,9 +284,10 @@ impl Engine {
         let mut locked: BTreeMap<String, Amount> = BTreeMap::new();
         type Lists = BTreeMap<[u8; 20], Vec<(String, Iou)>>;
         let (mut hot_balances, mut assets, mut frozen) = (Lists::new(), Lists::new(), Lists::new());
-        self.each_line(&account, seq, &mut |k, node| {
-            match node.get("LedgerEntryType").and_then(Value::as_str) {
-                Some("Escrow") => {
+        self.each_line(&account, seq, &mut |k, data| {
+            match entry_type(data) {
+                Some(LT_ESCROW) => {
+                    let node = xrpl_json::ledger_entry(k, data).map_err(internal)?;
                     let (cur, amount) = match node.get("Amount") {
                         Some(Value::String(s)) => (
                             "XRP".to_owned(),
@@ -239,8 +314,8 @@ impl Engine {
                     };
                     locked.insert(cur, next);
                 }
-                Some("RippleState") => {
-                    let l = Line::read(k, node)?;
+                Some(LT_RIPPLE_STATE) => {
+                    let l = Line::from_raw(k, data)?;
                     let lowest = l.low.issuer == account;
                     let freeze = l.flags
                         & if lowest {
@@ -388,13 +463,11 @@ impl Engine {
                 txs.push(Value::Object(t));
             }
         }
-        self.each_line(&account, seq, &mut |k, node| {
-            if limit == 0
-                || node.get("LedgerEntryType").and_then(Value::as_str) != Some("RippleState")
-            {
+        self.each_line(&account, seq, &mut |k, data| {
+            if limit == 0 || entry_type(data) != Some(LT_RIPPLE_STATE) {
                 return Ok(());
             }
-            let l = Line::read(k, node)?;
+            let l = Line::from_raw(k, data)?;
             let low = l.low.issuer == account;
             let no_ripple = l.flags
                 & if low {
@@ -487,5 +560,67 @@ mod tests {
         let e = hot_wallets(&p(json!({"hotwallet": ["nope"]})), 1).unwrap_err();
         assert_eq!((e.error, e.code), ("invalidHotWallet", 30));
         assert_eq!(e.message, "hotwalletMalformed");
+    }
+
+    /// An issued amount as xrpld stores it.
+    fn stored(neg: bool, m: u64, e: i32, currency: [u8; 20], issuer: [u8; 20]) -> Vec<u8> {
+        let mut x = 1u64 << 63;
+        if m != 0 {
+            if !neg {
+                x |= 1 << 62;
+            }
+            x |= ((e + 97) as u64) << 54 | m;
+        }
+        let mut v = x.to_be_bytes().to_vec();
+        v.extend(currency);
+        v.extend(issuer);
+        v
+    }
+
+    #[test]
+    fn stored_lines_read_as_their_json() {
+        let mut usd = [0u8; 20];
+        usd[12..15].copy_from_slice(b"USD");
+        let mut long = [0u8; 20];
+        long[..5].copy_from_slice(b"RLUSD");
+        let (lo, hi) = ([7u8; 20], [9u8; 20]);
+        let amounts = [
+            (false, 0, 0),
+            (false, 1_000_000_000_000_000, -15),
+            (true, 1_234_567_890_123_456, -20),
+            (true, 9_999_999_999_999_999, 80),
+            (false, 1_000_000_000_000_000, -96),
+            (false, 5_000_000_000_000_000, -5),
+        ];
+        let key = [1u8; 32];
+        for currency in [usd, long] {
+            for (i, b) in amounts.iter().enumerate() {
+                let (l, h) = (
+                    amounts[(i + 1) % amounts.len()],
+                    amounts[(i + 2) % amounts.len()],
+                );
+                let mut data = vec![0x11, 0x00, 0x72];
+                data.push(0x22);
+                data.extend(0x0002_0000u32.to_be_bytes());
+                data.push(0x62);
+                data.extend(stored(b.0, b.1, b.2, currency, [0; 20]));
+                data.push(0x66);
+                data.extend(stored(l.0, l.1, l.2, currency, lo));
+                data.push(0x67);
+                data.extend(stored(h.0, h.1, h.2, currency, hi));
+                assert_eq!(entry_type(&data), Some(LT_RIPPLE_STATE));
+                let node = xrpl_json::ledger_entry(&key, &data).unwrap();
+                let (a, j) = (
+                    Line::from_raw(&key, &data).unwrap(),
+                    Line::read(&key, &node).unwrap(),
+                );
+                assert_eq!(a.currency, j.currency);
+                assert_eq!(a.balance, j.balance);
+                assert_eq!(a.flags, j.flags);
+                for (x, y) in [(&a.low, &j.low), (&a.high, &j.high)] {
+                    assert_eq!((x.issuer, x.limit, &x.value), (y.issuer, y.limit, &y.value));
+                }
+            }
+        }
     }
 }

@@ -88,7 +88,7 @@ fn digits(v: u128) -> u32 {
 
 /// `IOUAmount` from a `Number`: rounded to 16 digits; too small is zero, too
 /// large is an overflow (xrpld throws).
-fn iou(neg: bool, v: u128, e: i32) -> Option<Iou> {
+pub(crate) fn iou(neg: bool, v: u128, e: i32) -> Option<Iou> {
     if v == 0 {
         return Some(IOU_ZERO);
     }

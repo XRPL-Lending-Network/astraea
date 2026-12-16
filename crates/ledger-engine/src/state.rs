@@ -151,6 +151,16 @@ fn mptoken_holder(data: &[u8]) -> Option<Holder> {
     Some((id, acc))
 }
 
+/// Threads `get_many` reads a large set on: half the cores, from 6 to 16.
+fn reader_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map_or(6, |n| n.get() / 2)
+            .clamp(6, 16)
+    })
+}
+
 fn version_key(key: &[u8; 32], sequence: u32) -> [u8; 36] {
     let mut k = [0u8; 36];
     k[..32].copy_from_slice(key);
@@ -1709,6 +1719,12 @@ impl StateStore {
                 ));
             }
         }
+        self.latest(key, at)
+    }
+
+    /// The last version of `key` in `objects` up to ledger `at`, for a
+    /// ledger at or after the snapshot.
+    fn latest(&self, key: &[u8; 32], at: u32) -> Result<Option<(u32, Vec<u8>)>, String> {
         let Some(guard) = self
             .objects
             .range(version_key(key, 0)..=version_key(key, at))
@@ -1730,25 +1746,37 @@ impl StateStore {
     /// on several threads.
     pub fn get_many(&self, keys: &[[u8; 32]], at: u32) -> Result<Vec<Option<Vec<u8>>>, String> {
         const PER_THREAD: usize = 32;
-        const THREADS: usize = 6;
+        // At or after the snapshot every key is read from `objects`: check
+        // that once, not for each key.
+        let live = self.base()?.is_some_and(|b| at >= b);
+        let get = |k: &[u8; 32]| -> Result<Option<Vec<u8>>, String> {
+            if live {
+                Ok(self
+                    .latest(k, at)?
+                    .and_then(|(_, v)| (!v.is_empty()).then_some(v)))
+            } else {
+                self.get(k, at)
+            }
+        };
         if keys.len() <= PER_THREAD {
             return keys
                 .iter()
                 .map(|k| {
                     crate::limits::check()?;
-                    self.get(k, at)
+                    get(k)
                 })
                 .collect();
         }
-        let chunk = keys.len().div_ceil(THREADS).max(PER_THREAD);
+        let chunk = keys.len().div_ceil(reader_threads()).max(PER_THREAD);
         // The readers work for the request: they keep to its deadline.
         let deadline = crate::limits::current();
+        let get = &get;
         let read = move |c: &[[u8; 32]]| {
             let _d = crate::limits::start_at(deadline);
             c.iter()
                 .map(|k| {
                     crate::limits::check()?;
-                    self.get(k, at)
+                    get(k)
                 })
                 .collect::<Vec<_>>()
         };

@@ -176,6 +176,12 @@ pub(crate) fn u32_field(node: &Map<String, Value>, field: &str) -> u64 {
 
 /// Directory page: entry keys and the next page number.
 fn dir_page(key: &[u8; 32], data: &[u8]) -> Res<(Vec<[u8; 32]>, u64)> {
+    dir_page_links(key, data).map(|(indexes, next, _)| (indexes, next))
+}
+
+/// Directory page: entry keys, the next page number and the previous one
+/// (on the root, the number of the last page).
+fn dir_page_links(key: &[u8; 32], data: &[u8]) -> Res<(Vec<[u8; 32]>, u64, u64)> {
     let node = xrpl_json::ledger_entry(key, data).map_err(internal)?;
     // Indexes is required on a directory page (it may be empty); if it is missing or
     // holds something other than keys, the state is corrupt, not an empty page.
@@ -192,13 +198,19 @@ fn dir_page(key: &[u8; 32], data: &[u8]) -> Res<(Vec<[u8; 32]>, u64)> {
                 .ok_or_else(broken)
         })
         .collect::<Res<Vec<_>>>()?;
-    let next = node
-        .get("IndexNext")
-        .and_then(Value::as_str)
-        .and_then(|s| u64::from_str_radix(s, 16).ok())
-        .unwrap_or(0);
-    Ok((indexes, next))
+    let link = |f: &str| {
+        node.get(f)
+            .and_then(Value::as_str)
+            .and_then(|s| u64::from_str_radix(s, 16).ok())
+            .unwrap_or(0)
+    };
+    Ok((indexes, link("IndexNext"), link("IndexPrevious")))
 }
+
+/// Most directory pages read ahead at once by a long walk.
+const PREFETCH_PAGES: u64 = 1 << 16;
+/// Fewest directory pages worth reading ahead.
+const PREFETCH_FROM: u64 = 64;
 
 /// A broken required link or field in the state: an error with the key,
 /// not a truncated "successful" response.
@@ -361,13 +373,22 @@ impl Engine {
             }
         }
         let mut visited = std::collections::HashSet::new();
+        // Pages read ahead: a long walk from the root reads the pages the
+        // root says exist in parallel instead of one after another. xrpld
+        // numbers new pages after the last one, so every page has a number
+        // up to the root's IndexPrevious; a page missing here is read as usual.
+        let mut ahead: std::collections::HashMap<u64, Vec<u8>> = std::collections::HashMap::new();
         loop {
             crate::limits::check_rpc()?;
             let k = dir_page_key(&root, page);
             if !visited.insert(page) {
                 return Err(corrupt(&k, "owner directory pages form a cycle"));
             }
-            let Some(data) = self.fetch(&k, seq)? else {
+            let data = match ahead.remove(&page) {
+                Some(d) => Some(d),
+                None => self.fetch(&k, seq)?,
+            };
+            let Some(data) = data else {
                 // No root: the account has no objects. A missing page that
                 // IndexNext points to means corrupt state.
                 if page == 0 && marker == [0; 32] {
@@ -378,7 +399,26 @@ impl Engine {
                 }
                 return Err(invalid_params("Owner directory not found."));
             };
-            let (indexes, next) = dir_page(&k, &data)?;
+            let (indexes, next, previous) = dir_page_links(&k, &data)?;
+            if page == 0 && found && previous > 1 {
+                // Pages a walk of `limit` entries needs if they are half
+                // full. A short walk (a page of account_lines) reads its few
+                // pages as before: reading ahead only pays off in parallel.
+                let want = previous
+                    .min(u64::from(limit / 16).saturating_add(2))
+                    .min(PREFETCH_PAGES);
+                if want >= PREFETCH_FROM {
+                    let numbers: Vec<u64> = (1..=want).collect();
+                    let keys: Vec<[u8; 32]> =
+                        numbers.iter().map(|n| dir_page_key(&root, *n)).collect();
+                    let pages = self.state.get_many(&keys, seq).map_err(internal)?;
+                    for (n, d) in numbers.into_iter().zip(pages) {
+                        if let Some(d) = d {
+                            ahead.insert(n, d);
+                        }
+                    }
+                }
+            }
             for key in indexes {
                 if !found {
                     found = key == marker;
