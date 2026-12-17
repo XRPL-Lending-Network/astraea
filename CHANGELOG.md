@@ -2,10 +2,14 @@
 
 ## 0.7.1
 
-- `gateway_balances`, `account_currencies` and `noripple_check` of a large issuer are about four times faster. The RLUSD issuer's owner directory holds about 105,000 entries on 3,300 pages; its `gateway_balances` took 1.15 s on the server itself and takes 0.28 s now. Compared on the same ledger with Clio 2.9 at s2.ripple.com, with one network round trip (TCP connect, 132 ms) taken off Clio's times, Clio answered in 0.54 to 0.69 s, and both answers were the same.
+- `gateway_balances`, `account_currencies` and `noripple_check` of a large issuer are about three times faster. The RLUSD issuer's owner directory holds about 105,000 entries on 3,300 pages; its `gateway_balances` took 1.15 s on the server itself and takes 0.28 to 0.41 s now. Compared on the same ledger with Clio 2.9 at s2.ripple.com, with one network round trip (TCP connect, 131 ms) taken off Clio's times, Clio answered the three methods in 0.50 to 0.72 s, and every answer was the same.
   - A long directory walk reads its pages ahead in parallel. xrpld numbers a new page after the last one, so the root's `IndexPrevious` bounds the page numbers. Short walks, such as one page of `account_lines`, read as before.
   - `get_many` checks the snapshot once per call, not once per key, and reads on half the cores, from 6 to 16 threads (it was 6).
   - Trust lines are read straight from their binary form instead of through JSON. A test checks that both reads agree.
+- Answers follow Clio 2.9, which s2.ripple.com runs now:
+  - `ledger` with `expand` adds the synthetic `nftoken_ids`, `nftoken_id` and `offer_id` to NFT transactions, as `tx` and `account_tx` already did.
+  - `urlgravatar` in `account_info` and `ledger_entry` is an https link.
+  - `account_objects` walks the NFT pages only when its `type` filter can keep them. Before, the pages took up part of `limit` for any type, so a page of tickets could hold one ticket fewer than Clio's.
 - The 0.6.7 notes compared the 0.8 s of that release with 1.0 s for Clio, but the Clio figure included the network round trip to s2.ripple.com. That comparison is removed.
 
 ## 0.7.0

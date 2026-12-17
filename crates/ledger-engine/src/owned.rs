@@ -508,8 +508,11 @@ impl Engine {
                 only.is_none_or(|o| o == t)
             }
         };
+        // Since Clio 2.9 the NFT pages are walked only when the filter can
+        // keep them; before, they took up part of `limit` for any type.
+        let nft = only.is_none_or(|o| o == "NFTokenPage");
         let mut objects = Vec::new();
-        let marker = self.owned(&account, seq, limit, cursor, true, &mut |k, d| {
+        let marker = self.owned(&account, seq, limit, cursor, nft, &mut |k, d| {
             let mut node = xrpl_json::ledger_entry(k, d).map_err(internal)?;
             if keep(
                 node.get("LedgerEntryType")

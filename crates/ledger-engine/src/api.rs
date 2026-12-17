@@ -941,7 +941,7 @@ impl Engine {
                 }
                 if !binary
                     && crate::rawjson::enabled()
-                    && let Some((mut t, m, _)) = self.expand_text(tx, meta, seq, api, false)?
+                    && let Some((mut t, m, _)) = self.expand_text(tx, meta, seq, api, true)?
                 {
                     // Written straight as text: the same JSON as below.
                     let funds = if owner_funds {
@@ -976,7 +976,8 @@ impl Engine {
                     }
                     continue;
                 }
-                let e = self.expand(tx, meta, seq, api, false, false)?;
+                // Clio 2.9 adds the synthetic NFT fields here (2.8 did not).
+                let e = self.expand(tx, meta, seq, api, false, true)?;
                 let funds = if owner_funds && !binary {
                     self.offer_funds(tx, seq)?
                 } else {
@@ -2062,7 +2063,8 @@ pub(crate) fn gravatar(node: &mut Map<String, Value>) {
     if node.get("LedgerEntryType").and_then(Value::as_str) == Some("AccountRoot")
         && let Some(h) = node.get("EmailHash").and_then(Value::as_str)
     {
-        let url = format!("http://www.gravatar.com/avatar/{}", h.to_lowercase());
+        // https since Clio 2.9 (2.8 wrote http).
+        let url = format!("https://www.gravatar.com/avatar/{}", h.to_lowercase());
         node.insert("urlgravatar".into(), json!(url));
     }
 }
