@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.1
+
+- `gateway_balances`, `account_currencies` and `noripple_check` of a large issuer are about four times faster. The RLUSD issuer's owner directory holds about 105,000 entries on 3,300 pages; its `gateway_balances` took 1.15 s on the server itself and takes 0.28 s now. Compared on the same ledger with Clio 2.9 at s2.ripple.com, with one network round trip (TCP connect, 132 ms) taken off Clio's times, Clio answered in 0.54 to 0.69 s, and both answers were the same.
+  - A long directory walk reads its pages ahead in parallel. xrpld numbers a new page after the last one, so the root's `IndexPrevious` bounds the page numbers. Short walks, such as one page of `account_lines`, read as before.
+  - `get_many` checks the snapshot once per call, not once per key, and reads on half the cores, from 6 to 16 threads (it was 6).
+  - Trust lines are read straight from their binary form instead of through JSON. A test checks that both reads agree.
+- The 0.6.7 notes compared the 0.8 s of that release with 1.0 s for Clio, but the Clio figure included the network round trip to s2.ripple.com. That comparison is removed.
+
 ## 0.7.0
 
 0.7.0 closes the 0.6 line. The code is that of 0.6.7; what is new is that the version index over the whole mainnet history has been built and checked, so a server can answer state at any ledger back to 32571.
@@ -15,7 +23,7 @@ Compared with Clio 2.8 on mainnet, the full Clio check after 0.6.7: 807 answers 
 Fixes from running 0.6.6 on mainnet: requests that ran past their limit, a state cache that was too small, and a version index build that ran out of memory.
 
 - `book_offers` for the RLUSD/XRP book kept a worker at 100% CPU for 94 s and then answered `tooBusy`. A busy book leaves a long trail of quality directories that were created and deleted again, and the walk went through all of them, checking the request's limit only between directories. At the state tree's ledger it now reads only the live keys; at other ledgers it checks the limit on every key, and from the state snapshot on it reads the versions in one forward pass instead of a seek per key. A `ledger_data` page checks the limit while skipping deleted keys too.
-- The state database had fjall's default block cache of 32 MiB, so nearly every read copied a block from the page cache and checked it again. It now has 2 GiB. `gateway_balances` and `account_currencies` of the RLUSD issuer took 4.2 s, close to the 5 s limit of the public door; they take 0.8 s now (Clio 1.0 s). The server's own memory grows by about as much as the cache holds.
+- The state database had fjall's default block cache of 32 MiB, so nearly every read copied a block from the page cache and checked it again. It now has 2 GiB. `gateway_balances` and `account_currencies` of the RLUSD issuer took 4.2 s, close to the 5 s limit of the public door; they take 0.8 s now. The server's own memory grows by about as much as the cache holds.
 - Reads of a large owner directory, the walk over owned objects, `mpt_holders` and the object scan behind proofs now check the request's limit; an exceeded limit in a proof is `tooBusy`, not `noEvidence`.
 - `serde_json` 1.0.157 for RUSTSEC-2026-0649, -0650 and -0659; `cargo deny check` is clean with an empty ignore list.
 - `astraea-state history-state-index` sorted each bucket whole in memory. Two mainnet buckets hold 30 GB of pairs each, and the build was killed past its 40 GB limit. A bucket larger than `--spill-after` pairs is now split by the next key byte and sorted in parts; the index is the same byte for byte. The build also gives back the memory of pairs it has written to disk and keeps 256 MiB of cold blocks instead of 4 GiB, since it reads each block once.
