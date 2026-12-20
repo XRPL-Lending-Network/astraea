@@ -125,6 +125,9 @@ pub type MptHolder = ([u8; 20], [u8; 32]);
 /// An object's key and its binary form.
 pub type KeyedObject = ([u8; 32], Vec<u8>);
 
+/// A key and its object as of a ledger, `None` when it does not exist then.
+pub type ScannedKey = ([u8; 32], Option<Vec<u8>>);
+
 /// Key of an MPT holder version: issuance, account, ledger.
 fn holder_key(id: &[u8; 24], acc: &[u8; 20], sequence: u32) -> [u8; 48] {
     let mut k = [0u8; 48];
@@ -1805,14 +1808,52 @@ impl StateStore {
         self.objects_after(at, None)
     }
 
-    /// For ledger_data, scan adjacent objects together. After a few
-    /// versions of one key, seek to the requested version and resume at
-    /// the next key. A busy account cannot make a page scan its history.
+    /// For `ledger_data` pages: every key with versions after `after`, without
+    /// the deleted ones. Each key checks the request's deadline.
+    /// `ledger_data` itself walks `objects_scan`, which also hands out the
+    /// deleted keys, so a page can stop on one of them.
     pub fn objects_page(
         &self,
         at: u32,
         after: Option<&[u8; 32]>,
     ) -> impl Iterator<Item = Result<KeyedObject, String>> + '_ {
+        let mut scan = self.objects_scan(at, after);
+        let mut done = false;
+        std::iter::from_fn(move || {
+            while !done {
+                if let Err(e) = crate::limits::check() {
+                    done = true;
+                    return Some(Err(e));
+                }
+                match scan.next()? {
+                    Ok((k, Some(d))) => return Some(Ok((k, d))),
+                    Ok((_, None)) => {}
+                    Err(e) => {
+                        done = true;
+                        return Some(Err(e));
+                    }
+                }
+            }
+            None
+        })
+    }
+
+    /// Every key with versions after `after`, in ascending order, with its object
+    /// as of ledger `at`, or `None` if it does not exist then (deleted, or not yet
+    /// created). Stops after the first error.
+    ///
+    /// Adjacent rows are scanned together. After a few versions of one key, it
+    /// seeks to the requested version and resumes at the next key, so a busy
+    /// account cannot make a page scan its history.
+    ///
+    /// Deleted keys pile up wherever objects come and go: the quality directories
+    /// of a busy order book leave runs of them that take seconds to walk. A caller
+    /// that sees them can end a page on one and go on from there next time.
+    pub fn objects_scan(
+        &self,
+        at: u32,
+        after: Option<&[u8; 32]>,
+    ) -> impl Iterator<Item = Result<ScannedKey, String>> + '_ {
         use std::ops::Bound;
         const SCAN_VERSIONS: usize = 4;
         let scan = move |after: Option<&[u8; 32]>| {
@@ -1826,37 +1867,34 @@ impl StateStore {
         };
         let mut it = scan(after);
         let live = self.base().is_ok_and(|base| base.is_some_and(|b| at >= b));
-        let mut next = move || -> Result<Option<KeyedObject>, String> {
-            loop {
-                crate::limits::check()?;
-                let Some((k, v)) = it.next().transpose()? else {
-                    return Ok(None);
+        let mut next = move || -> Result<Option<ScannedKey>, String> {
+            let Some((k, v)) = it.next().transpose()? else {
+                return Ok(None);
+            };
+            let key: [u8; 32] = k[..32].try_into().map_err(|_| "bad version key")?;
+            let seq = u32::from_be_bytes([k[32], k[33], k[34], k[35]]);
+            let mut value = (seq <= at).then_some(v);
+            let mut seen = 1;
+            while live && seen < SCAN_VERSIONS {
+                let Some(Ok((k, v))) =
+                    it.next_if(|row| row.as_ref().is_ok_and(|(k, _)| k[..32] == key))
+                else {
+                    break;
                 };
-                let key: [u8; 32] = k[..32].try_into().map_err(|_| "bad version key")?;
+                seen += 1;
                 let seq = u32::from_be_bytes([k[32], k[33], k[34], k[35]]);
-                let mut value = (seq <= at).then_some(v);
-                let mut seen = 1;
-                while live && seen < SCAN_VERSIONS {
-                    let Some(Ok((k, v))) =
-                        it.next_if(|row| row.as_ref().is_ok_and(|(k, _)| k[..32] == key))
-                    else {
-                        break;
-                    };
-                    seen += 1;
-                    let seq = u32::from_be_bytes([k[32], k[33], k[34], k[35]]);
-                    if seq <= at {
-                        value = Some(v);
-                    }
-                }
-                if !live || seen == SCAN_VERSIONS {
-                    it = scan(Some(&key));
-                    if let Some(data) = self.get(&key, at)? {
-                        return Ok(Some((key, data)));
-                    }
-                } else if let Some(data) = value.filter(|v| !v.is_empty()) {
-                    return Ok(Some((key, data.to_vec())));
+                if seq <= at {
+                    value = Some(v);
                 }
             }
+            if !live || seen == SCAN_VERSIONS {
+                it = scan(Some(&key));
+                return Ok(Some((key, self.get(&key, at)?)));
+            }
+            Ok(Some((
+                key,
+                value.filter(|v| !v.is_empty()).map(|v| v.to_vec()),
+            )))
         };
         let mut done = false;
         std::iter::from_fn(move || {
@@ -1867,6 +1905,19 @@ impl StateStore {
             done = !matches!(row, Some(Ok(_)));
             row
         })
+    }
+
+    /// Whether the store holds any version of `key`, live or deleted, at any
+    /// ledger: the keys `objects_scan` hands out.
+    pub fn has_versions(&self, key: &[u8; 32]) -> Result<bool, String> {
+        match self
+            .objects
+            .range(version_key(key, 0)..=version_key(key, u32::MAX))
+            .next()
+        {
+            None => Ok(false),
+            Some(g) => g.key().map(|_| true).map_err(err),
+        }
     }
 
     /// The first object with a key after `after` and before `before`, as of

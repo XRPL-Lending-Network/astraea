@@ -463,3 +463,65 @@ fn public_requests_do_not_read_old_state() {
     let (method, p) = &requests(&f, 1050)[0];
     assert!(answer(&a, method, p).get("error").is_none());
 }
+
+/// A `ledger_data` page that runs out of time ends early with a marker on the
+/// last key it looked at, a deleted one included, and the walk goes on from there
+/// to the same objects as one long page.
+#[test]
+fn ledger_data_short_pages_go_on_from_deleted_keys() {
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    // Z is created at 1030 and deleted at 1070: at 1101 only its versions are left.
+    let b = server_b(dir.path(), &f, 1101);
+    let at = |marker: Option<&str>| {
+        let mut p = json!({"ledger_index": 1101, "binary": true});
+        if let Some(m) = marker {
+            p["marker"] = json!(m);
+        }
+        params(p)
+    };
+    let keys = |page: &Value| -> Vec<String> {
+        page["state"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["index"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let whole = answer(&b, "ledger_data", &at(None));
+    assert!(whole.get("marker").is_none(), "{whole}");
+    let want = keys(&whole);
+    assert!(!want.contains(&hex::encode_upper(Z)));
+
+    // With the request's time spent from the start, each page looks at one key.
+    let mut got = Vec::new();
+    let mut marker: Option<String> = None;
+    let mut markers = Vec::new();
+    for _ in 0..1000 {
+        let page = {
+            let _d = ledger_engine::limits::start(std::time::Duration::ZERO);
+            answer(&b, "ledger_data", &at(marker.as_deref()))
+        };
+        assert!(page.get("error").is_none(), "{page}");
+        let k = keys(&page);
+        assert!(k.len() <= 1, "{page}");
+        got.extend(k);
+        match page.get("marker").and_then(Value::as_str) {
+            Some(m) => {
+                markers.push(m.to_string());
+                marker = Some(m.to_string());
+            }
+            None => break,
+        }
+    }
+    assert_eq!(got, want);
+    // Unless Z is the last key, a page stopped on it and the next went on from it.
+    let z = hex::encode_upper(Z);
+    let last = want.last().unwrap();
+    if z < *last {
+        assert!(markers.contains(&z), "{markers:?}");
+    }
+    // A key the store never held is still not a marker.
+    let unknown = answer(&b, "ledger_data", &at(Some(&"01".repeat(32))));
+    assert_eq!(unknown["error"], "invalidParams", "{unknown}");
+}

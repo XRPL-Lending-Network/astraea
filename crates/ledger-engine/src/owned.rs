@@ -10,6 +10,10 @@
 //!
 //! ledger_data returns objects in ascending key order after marker. Clio's
 //! `out_of_order` branch (walking the cache with a ledger sequence as marker) is not replicated.
+//! A page that has used half of the request's time ends early with a marker on
+//! the last key it looked at, which may be a deleted one (a run of deleted order
+//! book directories can take longer to walk than a request may run); such a
+//! marker is accepted on the next page.
 
 use serde_json::{Map, Value, json};
 
@@ -706,7 +710,9 @@ impl Engine {
                 );
             }
             Some(k) => {
-                if self.fetch(k, seq)?.is_none() {
+                // A short page may end on a deleted key: any key with versions
+                // is a place to go on from.
+                if self.fetch(k, seq)?.is_none() && !self.state.has_versions(k).map_err(internal)? {
                     return Err(invalid_params("markerDoesNotExist"));
                 }
             }
@@ -720,9 +726,18 @@ impl Engine {
         let mut state = crate::rawjson::Array::new(take);
         let mut last = None;
         let mut count = 0;
-        for item in self.state.objects_page(seq, marker.as_ref()) {
-            crate::limits::check_rpc()?;
+        // The last key looked at, deleted ones included, and whether the page
+        // stopped early on time.
+        let mut seen = None;
+        let mut short = false;
+        for item in self.state.objects_scan(seq, marker.as_ref()) {
+            if seen.is_some() && crate::limits::half_spent() {
+                short = true;
+                break;
+            }
             let (k, d) = item.map_err(internal)?;
+            seen = Some(k);
+            let Some(d) = d else { continue };
             count += 1;
             last = Some(k);
             state_row(&mut state, &k, &d, binary, |kind| {
@@ -741,6 +756,8 @@ impl Engine {
         if count == take
             && let Some(k) = last
         {
+            m.insert("marker".into(), json!(hex::encode_upper(k)));
+        } else if short && let Some(k) = seen {
             m.insert("marker".into(), json!(hex::encode_upper(k)));
         }
         Ok(m)

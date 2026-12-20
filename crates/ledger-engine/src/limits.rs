@@ -17,6 +17,7 @@ use crate::api::{RpcError, rpc_err};
 
 thread_local! {
     static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static STARTED: Cell<Option<Instant>> = const { Cell::new(None) };
     static NO_OLD_STATE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -50,13 +51,16 @@ pub struct Deadline(());
 impl Drop for Deadline {
     fn drop(&mut self) {
         DEADLINE.with(|d| d.set(None));
+        STARTED.with(|d| d.set(None));
         NO_OLD_STATE.with(|d| d.set(false));
     }
 }
 
 /// Starts the limit for the request about to run on this thread.
 pub fn start(limit: Duration) -> Deadline {
-    DEADLINE.with(|d| d.set(Some(Instant::now() + limit)));
+    let now = Instant::now();
+    DEADLINE.with(|d| d.set(Some(now + limit)));
+    STARTED.with(|d| d.set(Some(now)));
     Deadline(())
 }
 
@@ -85,7 +89,19 @@ pub fn current() -> Option<Instant> {
 /// sets none.
 pub fn start_at(at: Option<Instant>) -> Deadline {
     DEADLINE.with(|d| d.set(at));
+    STARTED.with(|d| d.set(None));
     Deadline(())
+}
+
+/// Whether half of the current request's time is spent. A handler that can
+/// answer with part of the result (a `ledger_data` page with a marker) stops
+/// here, long before `check` would end the request with `tooBusy`. False
+/// without a deadline, and on threads that only read for a request (`start_at`).
+pub fn half_spent() -> bool {
+    match (STARTED.with(Cell::get), DEADLINE.with(Cell::get)) {
+        (Some(s), Some(d)) => Instant::now() >= s + d.saturating_duration_since(s) / 2,
+        _ => false,
+    }
 }
 
 /// `Err(EXCEEDED)` once the current request is past its deadline. Without a
@@ -126,6 +142,28 @@ mod tests {
         assert!(check().is_ok());
         let _d = start(Duration::from_secs(60));
         assert!(check().is_ok());
+    }
+
+    #[test]
+    fn half_spent_follows_the_request() {
+        assert!(!half_spent());
+        {
+            let _d = start(Duration::from_secs(60));
+            assert!(!half_spent());
+        }
+        {
+            let _d = start(Duration::ZERO);
+            assert!(half_spent());
+        }
+        assert!(!half_spent());
+        // A reading thread has the deadline but no start: it never stops early.
+        let at = Some(Instant::now());
+        std::thread::spawn(move || {
+            let _d = start_at(at);
+            assert!(!half_spent());
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
