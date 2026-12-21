@@ -156,3 +156,31 @@ fn feature_matches_clio() {
     }
     assert!(checked >= 9, "only {checked} answers checked");
 }
+
+#[test]
+fn feature_reads_the_enabled_set_of_each_ledger() {
+    use ledger_engine::ledger::{Change, StateChange};
+
+    let dir = tempfile::tempdir().unwrap();
+    let e = server(dir.path(), &fixture());
+    let previous = e.state.header(AT).unwrap().unwrap();
+    let mut header = vec![0u8; 118];
+    header[..4].copy_from_slice(&(AT + 1).to_be_bytes());
+    header[12..44].copy_from_slice(&LedgerHeader::parse(&previous).unwrap().hash());
+    let change = StateChange {
+        key: ledger_engine::unknown::amendments_key(),
+        change: Change::Modified,
+        data: hex::decode("1100662200000000").unwrap(),
+    };
+    e.state.apply(AT + 1, &header, &[change]).unwrap();
+    e.state.set_confirmed(AT + 1).unwrap();
+
+    let id = hex::encode_upper(witness_core::sha512_half(b"Clawback"));
+    for (seq, enabled) in [(AT, true), (AT + 1, false), (AT, true)] {
+        for name in ["Clawback".to_owned(), id.to_ascii_lowercase()] {
+            let p = json!({"feature": name, "ledger_index": seq});
+            let result = e.handle("feature", p.as_object().unwrap()).unwrap();
+            assert_eq!(result[&id]["enabled"], enabled);
+        }
+    }
+}

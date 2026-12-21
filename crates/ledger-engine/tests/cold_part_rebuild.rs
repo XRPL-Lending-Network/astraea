@@ -29,50 +29,17 @@ use ledger_engine::cold::{self, Kinds};
 use ledger_engine::coldpatch;
 use ledger_engine::ledger::{Change, Ledger, StateChange};
 use sha2::{Digest, Sha256};
-use witness_core::ledger::{HEADER_LEN, LedgerHeader};
+use witness_core::ledger::LedgerHeader;
 
-const SAMPLE: &[u8] = include_bytes!("../../witness-core/tests/fixtures/ledger-107855813.xwtl.zst");
+mod common;
+use common::sample;
+
 /// Ledgers in the test chain and in the benchmark's.
 const TEST_LEDGERS: usize = 16;
 const BENCH_LEDGERS: usize = 48;
 /// Timed passes over the chain in one benchmark run.
 const BENCH_PASSES: usize = 5;
 const SEAL_ERROR: &str = "part does not match its seal";
-/// Transactions with their metadata.
-type Txs = Vec<(Vec<u8>, Vec<u8>)>;
-
-fn take<'a>(b: &mut &'a [u8], n: usize) -> &'a [u8] {
-    let (head, rest) = b.split_at(n);
-    *b = rest;
-    head
-}
-
-fn u32le(b: &mut &[u8]) -> usize {
-    u32::from_le_bytes(take(b, 4).try_into().unwrap()) as usize
-}
-
-/// Header and transactions of the sample (format in `witness-core`'s
-/// `tx_inclusion` test): magic, header, ledger hash and transaction root from
-/// Clio, the count, then for each transaction its Clio hash, tx and metadata.
-fn sample() -> (Vec<u8>, Txs) {
-    let raw = zstd::decode_all(SAMPLE).unwrap();
-    let mut b = &raw[..];
-    assert_eq!(take(&mut b, 6), b"XWTL\x00\x01");
-    let header = take(&mut b, HEADER_LEN).to_vec();
-    take(&mut b, 64);
-    let n = u32le(&mut b);
-    let txs = (0..n)
-        .map(|_| {
-            take(&mut b, 32);
-            let len = u32le(&mut b);
-            let tx = take(&mut b, len).to_vec();
-            let len = u32le(&mut b);
-            (tx, take(&mut b, len).to_vec())
-        })
-        .collect();
-    assert!(b.is_empty());
-    (header, txs)
-}
 
 /// `n` consecutive ledgers with the sample's transactions, chained by parent
 /// hash, with the state changes the metadata gives (the stored form's

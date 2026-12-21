@@ -79,21 +79,23 @@ impl Ledger {
         Ok(h)
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(
-            self.header.len()
-                + self
-                    .transactions
-                    .iter()
-                    .map(|(t, m)| t.len() + m.len() + 8)
-                    .sum::<usize>()
-                + self
-                    .changes
-                    .iter()
-                    .map(|c| c.data.len() + 37)
-                    .sum::<usize>()
-                + 8,
-        );
+    fn frame_len(&self) -> usize {
+        self.header.len()
+            + 4
+            + self
+                .transactions
+                .iter()
+                .map(|(t, m)| t.len() + m.len() + 8)
+                .sum::<usize>()
+    }
+
+    pub(crate) fn transaction_frame(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.frame_len());
+        self.write_frame(&mut out);
+        out
+    }
+
+    fn write_frame(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.header);
         out.extend_from_slice(&(self.transactions.len() as u32).to_le_bytes());
         for (tx, meta) in &self.transactions {
@@ -102,6 +104,16 @@ impl Ledger {
             out.extend_from_slice(&(meta.len() as u32).to_le_bytes());
             out.extend_from_slice(meta);
         }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let changes_len = 4 + self
+            .changes
+            .iter()
+            .map(|c| c.data.len() + 37)
+            .sum::<usize>();
+        let mut out = Vec::with_capacity(self.frame_len() + changes_len);
+        self.write_frame(&mut out);
         out.extend_from_slice(&(self.changes.len() as u32).to_le_bytes());
         for c in &self.changes {
             out.extend_from_slice(&c.key);
@@ -113,35 +125,73 @@ impl Ledger {
     }
 
     pub fn decode(b: &[u8]) -> Result<Ledger, String> {
-        let mut r = Reader { b, at: 0 };
-        let header = r.take(HEADER_LEN)?.to_vec();
-        let n = r.u32()?;
-        let mut transactions = Vec::with_capacity(n.min(100_000));
-        for _ in 0..n {
-            let l = r.u32()?;
-            let tx = r.take(l)?.to_vec();
-            let l = r.u32()?;
-            let meta = r.take(l)?.to_vec();
-            transactions.push((tx, meta));
-        }
-        let n = r.u32()?;
-        let mut changes = Vec::with_capacity(n.min(1_000_000));
-        for _ in 0..n {
-            let key: [u8; 32] = r.take(32)?.try_into().map_err(|_| "key")?;
-            let change = Change::from_u8(r.take(1)?[0]).ok_or("unknown change type")?;
-            let l = r.u32()?;
-            let data = r.take(l)?.to_vec();
-            changes.push(StateChange { key, change, data });
-        }
-        if r.at != b.len() {
-            return Err("trailing bytes after the ledger".into());
-        }
-        Ok(Ledger {
-            header,
-            transactions,
-            changes,
-        })
+        Ok(Self::decode_with_frame(b)?.0)
     }
+
+    pub(crate) fn decode_with_frame(b: &[u8]) -> Result<(Ledger, usize), String> {
+        let (transactions, end) = read_frame(b, |_, tx, meta| (tx.to_vec(), meta.to_vec()))?;
+        let mut changes = Vec::new();
+        read_changes(&b[end..], Some(&mut changes))?;
+        Ok((
+            Ledger {
+                header: b[..HEADER_LEN].to_vec(),
+                transactions,
+                changes,
+            },
+            end,
+        ))
+    }
+}
+
+/// One checked walk of the transaction frame. The caller keeps owned
+/// transactions, compact offsets or nothing (a validation-only walk).
+/// The returned offset is where the changes start in a complete ledger.
+pub(crate) fn read_frame<T>(
+    b: &[u8],
+    mut read: impl FnMut(usize, &[u8], &[u8]) -> T,
+) -> Result<(Vec<T>, usize), String> {
+    let mut r = Reader { b, at: 0 };
+    r.take(HEADER_LEN)?;
+    let n = r.u32()?;
+    if n > (b.len() - r.at) / 8 {
+        return Err("transaction count exceeds frame size".into());
+    }
+    let mut pairs = Vec::with_capacity(n.min(100_000));
+    for _ in 0..n {
+        let at = r.at;
+        let tx = r.blob()?;
+        let meta = r.blob()?;
+        pairs.push(read(at, tx, meta));
+    }
+    Ok((pairs, r.at))
+}
+
+/// Validate the entire changes record, copying objects only when needed.
+pub(crate) fn read_changes(b: &[u8], mut out: Option<&mut Vec<StateChange>>) -> Result<(), String> {
+    let mut r = Reader { b, at: 0 };
+    let n = r.u32()?;
+    if n > (b.len() - r.at) / 37 {
+        return Err("change count exceeds record size".into());
+    }
+    if let Some(changes) = &mut out {
+        changes.reserve(n.min(1_000_000));
+    }
+    for _ in 0..n {
+        let key = r.take(32)?.try_into().map_err(|_| "key")?;
+        let change = Change::from_u8(r.take(1)?[0]).ok_or("unknown change type")?;
+        let data = r.blob()?;
+        if let Some(changes) = &mut out {
+            changes.push(StateChange {
+                key,
+                change,
+                data: data.to_vec(),
+            });
+        }
+    }
+    if r.at != b.len() {
+        return Err("trailing bytes after the ledger".into());
+    }
+    Ok(())
 }
 
 struct Reader<'a> {
@@ -153,10 +203,15 @@ impl<'a> Reader<'a> {
     fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
         let s = self
             .b
-            .get(self.at..self.at + n)
+            .get(self.at..self.at.saturating_add(n))
             .ok_or_else(|| format!("ledger truncated at offset {}", self.at))?;
         self.at += n;
         Ok(s)
+    }
+
+    fn blob(&mut self) -> Result<&'a [u8], String> {
+        let n = self.u32()?;
+        self.take(n)
     }
 
     fn u32(&mut self) -> Result<usize, String> {

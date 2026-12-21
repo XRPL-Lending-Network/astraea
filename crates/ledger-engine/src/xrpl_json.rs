@@ -36,37 +36,32 @@ const GRANULAR_PERMISSIONS: [&str; 12] = [
     "MPTokenIssuanceUnlock",
 ];
 
-/// Name tables from `server_definitions`.
-#[derive(Debug)]
-pub struct Definitions {
-    fields: HashMap<(u16, u16), String>,
-    /// The same names by `type << 8 | field` for the small codes nearly
-    /// every field has: naming a field is the most frequent lookup of all,
-    /// and an index costs less than a hash.
-    quick: Vec<Option<String>>,
-    transaction_types: HashMap<u16, String>,
-    ledger_entry_types: HashMap<u16, String>,
-    results: HashMap<i32, String>,
-    permission_value: Option<(u16, u16)>,
+/// Protocol codes are dense within each type. Allocate only through
+/// the largest defined code, and store each name once.
+type Names = Vec<Option<Box<str>>>;
+
+fn set_name(names: &mut Names, code: u16, name: &str) {
+    let at = usize::from(code);
+    if names.len() <= at {
+        names.resize_with(at + 1, || None);
+    }
+    names[at] = Some(name.into());
 }
 
-const QUICK_TYPES: u16 = 64;
-
-fn quick_names(fields: &HashMap<(u16, u16), String>) -> Vec<Option<String>> {
-    let mut quick = vec![None; usize::from(QUICK_TYPES) << 8];
-    for (&(t, f), name) in fields {
-        if t < QUICK_TYPES && f < 256 {
-            quick[usize::from(t) << 8 | usize::from(f)] = Some(name.clone());
-        }
-    }
-    quick
+#[derive(Debug)]
+pub struct Definitions {
+    fields: Vec<Names>,
+    transaction_types: Names,
+    ledger_entry_types: Names,
+    results: HashMap<i32, String>,
+    permission_value: Option<(u16, u16)>,
 }
 
 fn load() -> Result<Definitions, String> {
     let d: Value =
         serde_json::from_str(include_str!("../definitions.json")).map_err(|e| e.to_string())?;
     let types = d["TYPES"].as_object().ok_or("TYPES")?;
-    let mut fields = HashMap::new();
+    let mut fields = vec![Names::new(); 256];
     let mut permission_value = None;
     for f in d["FIELDS"].as_array().ok_or("FIELDS")? {
         let (Some(name), Some(info)) = (f[0].as_str(), f[1].as_object()) else {
@@ -88,29 +83,26 @@ fn load() -> Result<Definitions, String> {
         if name == "PermissionValue" {
             permission_value = Some(key);
         }
-        fields.insert(key, name.to_owned());
+        set_name(&mut fields[usize::from(key.0)], key.1, name);
     }
-    let invert = |k: &str| -> Result<HashMap<i64, String>, String> {
-        Ok(d[k]
-            .as_object()
-            .ok_or(k.to_owned())?
-            .iter()
-            .filter_map(|(n, v)| v.as_i64().map(|v| (v, n.clone())))
-            .collect())
-    };
-    let u16s = |m: HashMap<i64, String>| {
-        m.into_iter()
-            .filter_map(|(k, v)| u16::try_from(k).ok().map(|k| (k, v)))
-            .collect()
+    let names = |table: &str| -> Result<Names, String> {
+        let mut names = Names::new();
+        for (name, code) in d[table].as_object().ok_or_else(|| table.to_owned())? {
+            if let Some(code) = code.as_u64().and_then(|v| u16::try_from(v).ok()) {
+                set_name(&mut names, code, name);
+            }
+        }
+        Ok(names)
     };
     Ok(Definitions {
-        quick: quick_names(&fields),
         fields,
-        transaction_types: u16s(invert("TRANSACTION_TYPES")?),
-        ledger_entry_types: u16s(invert("LEDGER_ENTRY_TYPES")?),
-        results: invert("TRANSACTION_RESULTS")?
-            .into_iter()
-            .filter_map(|(k, v)| i32::try_from(k).ok().map(|k| (k, v)))
+        transaction_types: names("TRANSACTION_TYPES")?,
+        ledger_entry_types: names("LEDGER_ENTRY_TYPES")?,
+        results: d["TRANSACTION_RESULTS"]
+            .as_object()
+            .ok_or("TRANSACTION_RESULTS")?
+            .iter()
+            .filter_map(|(name, v)| Some((i32::try_from(v.as_i64()?).ok()?, name.clone())))
             .collect(),
         permission_value,
     })
@@ -127,23 +119,31 @@ pub fn definitions() -> &'static Definitions {
 
 impl Definitions {
     pub fn transaction_type(&self, code: u16) -> Option<&str> {
-        self.transaction_types.get(&code).map(String::as_str)
+        self.transaction_types.get(usize::from(code))?.as_deref()
     }
 
     /// Whether `name`, compared without case, is a transaction type.
     pub fn is_transaction_type(&self, name: &str) -> bool {
         self.transaction_types
-            .values()
+            .iter()
+            .flatten()
             .any(|t| t.eq_ignore_ascii_case(name))
     }
 
     /// Whether the field (type code, field code) is in the definitions.
     pub fn knows_field(&self, type_code: u16, field_code: u16) -> bool {
-        self.fields.contains_key(&(type_code, field_code))
+        self.field_name(type_code, field_code).is_some()
+    }
+
+    fn field_name(&self, t: u16, c: u16) -> Option<&str> {
+        self.fields
+            .get(usize::from(t))?
+            .get(usize::from(c))?
+            .as_deref()
     }
 
     pub fn ledger_entry_type(&self, code: u16) -> Option<&str> {
-        self.ledger_entry_types.get(&code).map(String::as_str)
+        self.ledger_entry_types.get(usize::from(code))?.as_deref()
     }
 
     pub fn result(&self, code: i32) -> Option<&str> {
@@ -155,37 +155,38 @@ impl Definitions {
 /// and metadata, and Base58Check costs two SHA-256 and a long division, so
 /// each thread remembers the addresses it wrote last.
 pub fn account(a: &[u8]) -> String {
+    with_account(a, str::to_owned)
+}
+
+fn with_account<T>(a: &[u8], use_address: impl FnOnce(&str) -> T) -> T {
     const REMEMBERED: usize = 4096;
     thread_local! {
         static RECENT: std::cell::RefCell<std::collections::HashMap<[u8; 20], Box<str>>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
     }
     let Ok(key) = <[u8; 20]>::try_from(a) else {
-        return encode_base58(0, a);
+        return use_address(&encode_base58(0, a));
     };
     RECENT.with(|r| {
         let mut r = r.borrow_mut();
         if let Some(s) = r.get(&key) {
-            return String::from(&**s);
+            return use_address(s);
         }
         let s = encode_base58(0, a);
         if r.len() >= REMEMBERED {
             r.clear();
         }
-        r.insert(key, s.as_str().into());
-        s
+        let result = use_address(&s);
+        r.insert(key, s.into_boxed_str());
+        result
     })
 }
 
 /// Upper-case hex through a table: `hex::encode_upper` collects the string
 /// one char at a time, and hashes and blobs are most of an answer.
 pub(crate) fn hex_upper(b: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = Vec::with_capacity(b.len() * 2);
-    for &x in b {
-        out.push(DIGITS[usize::from(x >> 4)]);
-        out.push(DIGITS[usize::from(x & 0x0F)]);
-    }
+    append_hex(b, &mut out);
     // Only ASCII digits were pushed.
     String::from_utf8(out).unwrap_or_default()
 }
@@ -224,7 +225,7 @@ pub fn iou_text(negative: bool, mantissa: u64, offset: i32) -> String {
         return "0".into();
     }
     let raw = mantissa.to_string();
-    let mut ret = String::new();
+    let mut ret = String::with_capacity(28);
     if negative {
         ret.push('-');
     }
@@ -235,75 +236,121 @@ pub fn iou_text(negative: bool, mantissa: u64, offset: i32) -> String {
         ret.push_str(&offset.to_string());
         return ret;
     }
-    decimal(&mut ret, &raw, offset as isize + 43, 27, 23);
+    decimal(&mut ret, &raw, offset as isize + 16);
     ret
 }
 
-/// Integer and fractional parts without extra zeros: the part shared by `STAmount::getText`
-/// and `to_string(Number)`: mantissa digits padded with zeros, decimal point at
-/// `offset` from the start.
-fn decimal(ret: &mut String, raw: &str, offset: isize, pad_prefix: usize, pad_suffix: usize) {
-    let val = format!("{}{raw}{}", "0".repeat(pad_prefix), "0".repeat(pad_suffix));
-    let v = val.as_bytes();
-    let offset = offset.clamp(0, v.len() as isize) as usize;
-    let mut pre_from = 0;
-    if offset > pad_prefix {
-        pre_from = pad_prefix;
-    }
-    while pre_from < offset && v[pre_from] == b'0' {
-        pre_from += 1;
-    }
-    let mut post_to = v.len();
-    if post_to - offset > pad_suffix {
-        post_to -= pad_suffix;
-    }
-    while post_to > offset && v[post_to - 1] == b'0' {
-        post_to -= 1;
-    }
-    if pre_from == offset {
-        ret.push('0');
+/// Insert a decimal point relative to the first mantissa digit. The
+/// callers supply nonzero mantissas and small, bounded decimal exponents.
+fn decimal(ret: &mut String, raw: &str, point: isize) {
+    if point <= 0 {
+        ret.push_str("0.");
+        ret.extend(std::iter::repeat_n('0', (-point) as usize));
+        ret.push_str(raw.trim_end_matches('0'));
+    } else if point as usize >= raw.len() {
+        ret.push_str(raw);
+        ret.extend(std::iter::repeat_n('0', point as usize - raw.len()));
     } else {
-        ret.push_str(&val[pre_from..offset]);
+        let (whole, fraction) = raw.split_at(point as usize);
+        ret.push_str(whole);
+        let fraction = fraction.trim_end_matches('0');
+        if !fraction.is_empty() {
+            ret.push('.');
+            ret.push_str(fraction);
+        }
     }
-    if post_to != offset {
-        ret.push('.');
-        ret.push_str(&val[offset..post_to]);
+}
+
+/// Share amount decoding between the value and text writers. A text
+/// response needs no map, keys or cloned address for each issued amount.
+enum Amount<'a> {
+    Drops(bool, u64),
+    Mpt(bool, u64, &'a [u8]),
+    Issued {
+        code: &'a [u8],
+        issuer: &'a [u8],
+        value: String,
+    },
+}
+
+fn decode_amount(v: &[u8]) -> Amount<'_> {
+    match v.len() {
+        48 => {
+            let x = be_u64(v);
+            let mantissa = x & ((1 << 54) - 1);
+            let offset = ((x >> 54) & 0xFF) as i32 - 97;
+            Amount::Issued {
+                code: &v[8..28],
+                issuer: &v[28..48],
+                value: iou_text(x & 0x4000_0000_0000_0000 == 0, mantissa, offset),
+            }
+        }
+        33 => {
+            let n = be_u64(&v[1..9]);
+            Amount::Mpt(v[0] & 0x40 == 0 && n != 0, n, &v[9..])
+        }
+        _ => {
+            let x = be_u64(v);
+            let n = x & 0x3FFF_FFFF_FFFF_FFFF;
+            Amount::Drops(x & 0x4000_0000_0000_0000 == 0 && n != 0, n)
+        }
     }
 }
 
 /// Amount: XRP is a string in drops; issued currencies and MPT are objects.
 pub fn amount(v: &[u8]) -> Value {
-    match v.len() {
-        48 => {
-            let x = be_u64(v);
-            let negative = x & 0x4000_0000_0000_0000 == 0;
-            let mantissa = x & ((1 << 54) - 1);
-            let offset = ((x >> 54) & 0xFF) as i32 - 97;
-            json!({
-                "currency": currency(&v[8..28]),
-                "issuer": account(&v[28..48]),
-                "value": iou_text(negative && mantissa != 0, mantissa, offset),
-            })
+    let signed = |negative: bool, n: u64| {
+        if negative {
+            format!("-{n}")
+        } else {
+            n.to_string()
         }
-        33 => {
-            let negative = v[0] & 0x40 == 0;
-            let value = be_u64(&v[1..9]);
-            let text = if negative && value != 0 {
-                format!("-{value}")
-            } else {
-                value.to_string()
-            };
-            json!({ "mpt_issuance_id": hex_upper(&v[9..33]), "value": text })
+    };
+    match decode_amount(v) {
+        Amount::Drops(neg, n) => Value::String(signed(neg, n)),
+        Amount::Mpt(neg, n, id) => {
+            json!({ "mpt_issuance_id": hex_upper(id), "value": signed(neg, n) })
         }
-        _ => {
-            let x = be_u64(v);
-            let drops = x & 0x3FFF_FFFF_FFFF_FFFF;
-            let negative = x & 0x4000_0000_0000_0000 == 0 && drops != 0;
-            Value::String(if negative {
-                format!("-{drops}")
-            } else {
-                drops.to_string()
-            })
+        Amount::Issued {
+            code,
+            issuer,
+            value,
+        } => json!({
+            "currency": currency(code), "issuer": account(issuer), "value": value,
+        }),
+    }
+}
+
+fn write_amount(v: &[u8], out: &mut Vec<u8>) {
+    fn signed(neg: bool, n: u64, out: &mut Vec<u8>) {
+        out.push(b'"');
+        if neg {
+            out.push(b'-');
+        }
+        write_u64(n, out);
+        out.push(b'"');
+    }
+    match decode_amount(v) {
+        Amount::Drops(neg, n) => signed(neg, n, out),
+        Amount::Mpt(neg, n, id) => {
+            out.extend_from_slice(br#"{"mpt_issuance_id":"#);
+            write_hex(id, out);
+            out.extend_from_slice(br#","value":"#);
+            signed(neg, n, out);
+            out.push(b'}');
+        }
+        Amount::Issued {
+            code,
+            issuer,
+            value,
+        } => {
+            out.extend_from_slice(br#"{"currency":"#);
+            write_str(&currency(code), out);
+            out.extend_from_slice(br#","issuer":"#);
+            with_account(issuer, |s| write_str(s, out));
+            out.extend_from_slice(br#","value":"#);
+            write_str(&value, out);
+            out.push(b'}');
         }
     }
 }
@@ -371,16 +418,8 @@ pub(crate) fn number_text(negative: bool, mantissa: u128, exponent: i32, range_l
         }
         return ret;
     }
-    let pad_prefix = (range_log + 12) as usize;
-    let pad_suffix = (range_log + 8) as usize;
-    let offset = exponent as isize + pad_prefix as isize + range_log as isize + 1;
-    decimal(
-        &mut ret,
-        &mantissa.to_string(),
-        offset,
-        pad_prefix,
-        pad_suffix,
-    );
+    let point = exponent as isize + range_log as isize + 1;
+    decimal(&mut ret, &mantissa.to_string(), point);
     ret
 }
 
@@ -465,28 +504,33 @@ fn xchain_bridge(v: &[u8]) -> Value {
     })
 }
 
+/// Transaction results, transaction types and ledger types have names.
+fn short_code<'a>(d: &'a Definitions, f: &Field<'_>) -> (u16, Option<&'a str>) {
+    let v = f.value;
+    if f.id.type_code == types::UINT8 {
+        let name = if f.id.field_code == 3 {
+            d.result(i32::from(v[0]))
+        } else {
+            None
+        };
+        return (u16::from(v[0]), name);
+    }
+    let n = u16::from_be_bytes([v[0], v[1]]);
+    let name = match f.id.field_code {
+        1 => d.ledger_entry_type(n),
+        2 => d.transaction_type(n),
+        _ => None,
+    };
+    (n, name)
+}
+
 fn field_value(d: &Definitions, f: &Field<'_>) -> Result<Value, String> {
     let v = f.value;
     let id = f.id;
     Ok(match id.type_code {
-        types::UINT8 => {
-            if (id.type_code, id.field_code) == (types::UINT8, 3) {
-                match d.result(i32::from(v[0])) {
-                    Some(n) => json!(n),
-                    None => json!(v[0]),
-                }
-            } else {
-                json!(v[0])
-            }
-        }
-        types::UINT16 => {
-            let n = u16::from_be_bytes([v[0], v[1]]);
-            let name = match id.field_code {
-                1 => d.ledger_entry_type(n),
-                2 => d.transaction_type(n),
-                _ => None,
-            };
-            name.map_or(json!(n), |s| json!(s))
+        types::UINT8 | types::UINT16 => {
+            let (n, name) = short_code(d, f);
+            name.map_or_else(|| Value::from(n), Value::from)
         }
         types::UINT32 => {
             let n = u32::from_be_bytes([v[0], v[1], v[2], v[3]]);
@@ -532,7 +576,7 @@ fn field_value(d: &Definitions, f: &Field<'_>) -> Result<Value, String> {
             let mut out = Vec::new();
             for item in stobject::items(v).map_err(|e| e.to_string())? {
                 let mut m = Map::new();
-                m.insert(name(d, &item)?, object(d, item.value)?);
+                m.insert(name(d, &item)?.into(), object(d, item.value)?);
                 out.push(Value::Object(m));
             }
             Value::Array(out)
@@ -546,28 +590,10 @@ fn field_value(d: &Definitions, f: &Field<'_>) -> Result<Value, String> {
     })
 }
 
-fn name(d: &Definitions, f: &Field<'_>) -> Result<String, String> {
+fn name<'a>(d: &'a Definitions, f: &Field<'_>) -> Result<&'a str, String> {
     let (t, c) = (f.id.type_code, f.id.field_code);
-    let found = if t < QUICK_TYPES && c < 256 {
-        d.quick[usize::from(t) << 8 | usize::from(c)].as_ref()
-    } else {
-        d.fields.get(&(t, c))
-    };
-    found
-        .cloned()
+    d.field_name(t, c)
         .ok_or_else(|| format!("unknown field {t}:{c}"))
-}
-
-/// The name of a field in the embedded definitions, borrowed from them.
-fn static_name(f: &Field<'_>) -> Result<&'static str, String> {
-    let d = definitions();
-    let (t, c) = (f.id.type_code, f.id.field_code);
-    let found = if t < QUICK_TYPES && c < 256 {
-        d.quick[usize::from(t) << 8 | usize::from(c)].as_deref()
-    } else {
-        d.fields.get(&(t, c)).map(String::as_str)
-    };
-    found.ok_or_else(|| format!("unknown field {t}:{c}"))
 }
 
 /// One member of an object written as text: a field of the binary object,
@@ -589,10 +615,20 @@ pub struct TextObject<'a> {
 
 impl<'a> TextObject<'a> {
     pub fn decode(buf: &'a [u8]) -> Result<TextObject<'a>, String> {
-        let fields = stobject::fields(buf).map_err(|e| e.to_string())?;
-        let mut members = Vec::with_capacity(fields.len() + 4);
-        for f in fields {
-            members.push((static_name(&f)?, Put::Field(f)));
+        let mut members = Vec::with_capacity(8);
+        let d = definitions();
+        let mut error = None;
+        stobject::visit(buf, |path, f| {
+            if path.is_empty() && error.is_none() {
+                match name(d, &f) {
+                    Ok(key) => members.push((key, Put::Field(f))),
+                    Err(e) => error = Some(e),
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        if let Some(e) = error {
+            return Err(e);
         }
         Ok(TextObject { members })
     }
@@ -605,6 +641,20 @@ impl<'a> TextObject<'a> {
             Some((_, Put::Value(v))) => Ok(Some(v.clone())),
             None => Ok(None),
         }
+    }
+
+    /// A borrowed binary field can also be written under a derived name
+    /// (DeliverMax or delivered_amount) without building a JSON amount.
+    pub(crate) fn field(&self, name: &str) -> Option<Field<'a>> {
+        match self.members.iter().rev().find(|(n, _)| *n == name) {
+            Some((_, Put::Field(f))) => Some(*f),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn set_field(&mut self, name: &'a str, f: Field<'a>) {
+        self.remove(name);
+        self.members.push((name, Put::Field(f)));
     }
 
     pub fn set(&mut self, name: &'a str, v: Value) {
@@ -643,6 +693,20 @@ impl<'a> TextObject<'a> {
         Ok(())
     }
 
+    /// The flat API v1 transaction shares the top-level response map
+    /// with the transport. Its nested metadata can still use text.
+    pub(crate) fn into_map(self) -> Result<Map<String, Value>, String> {
+        let mut out = Map::new();
+        for (name, put) in self.members {
+            let value = match put {
+                Put::Field(f) => field_value(definitions(), &f)?,
+                Put::Value(v) => v,
+            };
+            out.insert(name.to_owned(), value);
+        }
+        Ok(out)
+    }
+
     pub fn into_text(self) -> Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(1024);
         self.write(&mut out)?;
@@ -654,19 +718,34 @@ fn write_str(s: &str, out: &mut Vec<u8>) {
     let _ = serde_json::to_writer(&mut *out, s);
 }
 
-fn write_hex(v: &[u8], out: &mut Vec<u8>) {
-    const DIGITS: &[u8; 16] = b"0123456789ABCDEF";
-    out.push(b'"');
-    for &x in v {
-        out.push(DIGITS[usize::from(x >> 4)]);
-        out.push(DIGITS[usize::from(x & 0x0F)]);
+#[inline]
+fn append_hex(bytes: &[u8], out: &mut Vec<u8>) {
+    const HEX: [[u8; 2]; 256] = {
+        let digits = b"0123456789ABCDEF";
+        let mut table = [[0; 2]; 256];
+        let mut i = 0;
+        while i < table.len() {
+            table[i] = [digits[i >> 4], digits[i & 15]];
+            i += 1;
+        }
+        table
+    };
+    let start = out.len();
+    out.resize(start + 2 * bytes.len(), 0);
+    for (pair, &byte) in out[start..].as_chunks_mut::<2>().0.iter_mut().zip(bytes) {
+        *pair = HEX[usize::from(byte)];
     }
+}
+
+#[inline]
+pub(crate) fn write_hex(v: &[u8], out: &mut Vec<u8>) {
+    out.push(b'"');
+    append_hex(v, out);
     out.push(b'"');
 }
 
 fn write_u64(n: u64, out: &mut Vec<u8>) {
-    use std::io::Write as _;
-    let _ = write!(out, "{n}");
+    let _ = serde_json::to_writer(out, &n);
 }
 
 /// A field's value as text, the same text `field_value` would serialize to.
@@ -688,7 +767,7 @@ fn write_field(f: &Field<'_>, out: &mut Vec<u8>) -> Result<(), String> {
                     out.push(b',');
                 }
                 out.push(b'{');
-                write_str(static_name(item)?, out);
+                write_str(name(d, item)?, out);
                 out.push(b':');
                 TextObject::decode(item.value)?.write(out)?;
                 out.push(b'}');
@@ -703,10 +782,24 @@ fn write_field(f: &Field<'_>, out: &mut Vec<u8>) -> Result<(), String> {
         | types::UINT512
         | types::UINT96
         | types::BLOB => write_hex(v, out),
-        types::ACCOUNT => {
-            out.push(b'"');
-            out.extend_from_slice(account(v).as_bytes());
-            out.push(b'"');
+        types::ACCOUNT => with_account(v, |s| write_str(s, out)),
+        types::AMOUNT => write_amount(v, out),
+        types::UINT8 | types::UINT16 => {
+            let (n, name) = short_code(d, f);
+            match name {
+                Some(s) => write_str(s, out),
+                None => write_u64(u64::from(n), out),
+            }
+        }
+        types::VECTOR256 => {
+            out.push(b'[');
+            for (i, chunk) in v.chunks(32).enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                write_hex(chunk, out);
+            }
+            out.push(b']');
         }
         types::UINT32 if Some((id.type_code, id.field_code)) != d.permission_value => {
             let n = u32::from_be_bytes(v[..4].try_into().map_err(|_| "short UInt32")?);
@@ -723,9 +816,56 @@ fn write_field(f: &Field<'_>, out: &mut Vec<u8>) -> Result<(), String> {
 pub fn object(d: &Definitions, buf: &[u8]) -> Result<Value, String> {
     let mut m = Map::new();
     for f in stobject::fields(buf).map_err(|e| e.to_string())? {
-        m.insert(name(d, &f)?, field_value(d, &f)?);
+        m.insert(name(d, &f)?.into(), field_value(d, &f)?);
     }
     Ok(Value::Object(m))
+}
+
+/// Walk the top level without allocating field lists. As in JSON
+/// expansion, unknown names at any depth make the whole object invalid.
+pub(crate) fn checked_fields<'a>(
+    buf: &'a [u8],
+    mut read: impl FnMut(Field<'a>),
+) -> Result<(), String> {
+    let d = definitions();
+    let mut error = None;
+    stobject::visit(buf, |path, f| {
+        if error.is_none() {
+            error = name(d, &f).err();
+        }
+        if path.is_empty() {
+            read(f);
+        }
+    })
+    .map_err(|e| e.to_string())?;
+    error.map_or(Ok(()), Err)
+}
+
+/// Return the last top-level match, as object() does.
+pub(crate) fn checked_field(buf: &[u8], want: stobject::FieldId) -> Result<Option<&[u8]>, String> {
+    let mut found = None;
+    checked_fields(buf, |f| {
+        if f.id == want {
+            found = Some(f.value);
+        }
+    })?;
+    Ok(found)
+}
+
+pub(crate) fn ledger_kind(data: &[u8]) -> Result<Option<&'static str>, String> {
+    let field = checked_field(data, stobject::fields::LEDGER_ENTRY_TYPE)?;
+    Ok(field.and_then(|v| definitions().ledger_entry_type(u16::from_be_bytes([v[0], v[1]]))))
+}
+
+pub(crate) fn transaction_kind(tx: &[u8]) -> Result<Option<&'static str>, String> {
+    let field = checked_field(tx, stobject::FieldId::new(types::UINT16, 2))?;
+    Ok(field.and_then(|v| definitions().transaction_type(u16::from_be_bytes([v[0], v[1]]))))
+}
+
+pub(crate) fn binary_index(tx: &[u8], meta: &[u8]) -> Result<u32, String> {
+    checked_field(tx, stobject::FieldId::new(types::UINT16, 2))?;
+    let field = checked_field(meta, stobject::FieldId::new(types::UINT32, 28))?;
+    Ok(field.and_then(stobject::u32_of).unwrap_or(0))
 }
 
 /// Transaction: fields and `hash`, as in `STTx::getJson`.
@@ -779,17 +919,39 @@ mod tests {
         assert_eq!(d.transaction_type(0), Some("Payment"));
         assert_eq!(d.ledger_entry_type(0x61), Some("AccountRoot"));
         assert_eq!(d.result(0), Some("tesSUCCESS"));
-        assert_eq!(d.fields.get(&(8, 1)).map(String::as_str), Some("Account"));
-        // The quick table and the map name every field the same way.
-        for (&(t, f), n) in &d.fields {
-            if t < QUICK_TYPES && f < 256 {
-                assert_eq!(
-                    d.quick[usize::from(t) << 8 | usize::from(f)].as_ref(),
-                    Some(n)
-                );
+        assert_eq!(d.field_name(8, 1), Some("Account"));
+        assert_eq!(d.field_name(256, 1), None);
+        assert_eq!(d.field_name(2, u16::MAX), None);
+        assert_eq!(d.transaction_type(u16::MAX), None);
+        assert_eq!(d.ledger_entry_type(u16::MAX), None);
+        let source: Value = serde_json::from_str(include_str!("../definitions.json")).unwrap();
+        let mut count = 0;
+        for f in source["FIELDS"].as_array().unwrap() {
+            let Some(kind) = f[1]["type"].as_str() else {
+                continue;
+            };
+            let (Some(t), Some(n)) = (source["TYPES"][kind].as_u64(), f[1]["nth"].as_u64()) else {
+                continue;
+            };
+            if (1..=255).contains(&t) && (1..=255).contains(&n) {
+                assert_eq!(d.field_name(t as u16, n as u16), f[0].as_str());
+                count += 1;
             }
         }
-        assert!(d.quick.iter().flatten().count() > 100);
+        assert!(count > 100);
+        assert_eq!(count, d.fields.iter().flatten().flatten().count());
+    }
+
+    #[test]
+    fn binary_fields_keep_json_checks_and_last_value() {
+        let tx = [0x12, 0, 0];
+        let meta = [0x20, 28, 0, 0, 0, 1, 0x20, 28, 0, 0, 0, 3];
+        assert_eq!(binary_index(&tx, &meta).unwrap(), 3);
+        assert_eq!(transaction_kind(&tx).unwrap(), Some("Payment"));
+        assert!(binary_index(&tx, &meta[..11]).is_err());
+        let unknown = [0xF8, 0xE3, 0x20, 255, 0, 0, 0, 0, 0xE1, 0xF1];
+        assert!(metadata(&unknown).is_err());
+        assert!(binary_index(&tx, &unknown).is_err());
     }
 
     #[test]
@@ -865,6 +1027,8 @@ mod tests {
             for k in ["tx_blob", "meta_blob"] {
                 let b = hex::decode(t[k].as_str().unwrap()).unwrap();
                 let text = TextObject::decode(&b).unwrap().into_text().unwrap();
+                let fields = TextObject::decode(&b).unwrap().into_map().unwrap();
+                assert_eq!(Value::Object(fields), object(definitions(), &b).unwrap());
                 let expected = serde_json::to_vec(&object(definitions(), &b).unwrap()).unwrap();
                 assert_eq!(
                     String::from_utf8(text).unwrap(),

@@ -1,26 +1,190 @@
 //! Compiled, byte-exact document programs. No per-field Rc/Vec allocation at read time.
 use super::*;
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
-/// Transaction hashes of a block by position, shared with the pool so that a
-/// block prepared again after eviction does not hash its transactions again.
-pub(crate) type TxMemo = Arc<[OnceLock<[u8; 32]>]>;
+use witness_core::ledger::HEADER_LEN;
+
+mod projection;
+
+const PAIR_BYTES: usize = 4096;
+
+/// Evicted IDs and, for ledgers that served a complete list, the
+/// permutation already validated by that read. No block payload is kept.
+pub(crate) struct TxMemo {
+    pub(crate) hashes: Vec<Option<[u8; 32]>>,
+    layout: Vec<Planned>,
+    pub(crate) bytes: usize,
+}
+
+impl TxMemo {
+    pub(crate) fn ids(&self, local: usize, seq: u32, storage: bool) -> Option<Vec<[u8; 32]>> {
+        self.layout
+            .get(local)?
+            .recalled_ids(&self.hashes, seq, storage)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdList {
+    Unread,
+    Encoded,
+    HeaderChecked,
+}
+
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Atom {
-    pub(crate) at: u32,
-    pub(crate) len: u32,
+struct Atom {
+    at: u32,
+    len: u32,
 }
-pub(crate) const NODE: u32 = u32::MAX - 3;
-#[derive(Clone, Hash, PartialEq, Eq)]
-pub(crate) enum PlanOp {
-    Fixed(Vec<u8>),
-    Value,
-    Child,
+// Literal lengths end at MAX, and folded fields start at bit 30.
+// Keep bit 31 available for a two-word instruction.
+const TX: u32 = MAX as u32 + 1;
+const KEY: u32 = MAX as u32 + 2;
+const REPEAT: u32 = MAX as u32 + 3;
+// Most variable fields are preceded by a one-to-three-byte fixed header.
+// Store its literal offset next to the value length in one instruction.
+// The arena limit leaves bits 29 and 30 free on ordinary lengths, even
+// on fixed literals. Hash references use the separate TX and KEY tags.
+const FIELD: u32 = 1 << 30;
+const HEADER_MASK: u32 = (1 << 20) - 1;
+const FIELD_TX: u32 = 255;
+const FIELD_KEY: u32 = 254;
+#[derive(Clone, Copy)]
+struct Prefix(u32);
+impl Prefix {
+    fn take(program: &mut Vec<Op>) -> Self {
+        if let Some(&Op::Value(h)) = program.last()
+            && (1..=3).contains(&h.len)
+            && h.at <= HEADER_MASK
+        {
+            program.pop();
+            return Self(FIELD | (h.len << 28) | (h.at << 8));
+        }
+        Self(0)
+    }
+    #[inline]
+    fn emit(self, out: &mut Program, mut a: Atom) {
+        if self.0 != 0 {
+            let len = match a.len {
+                KEY => FIELD_KEY,
+                TX => FIELD_TX,
+                n if n < FIELD_KEY => n,
+                _ => {
+                    out.push(self.header());
+                    out.push(a);
+                    return;
+                }
+            };
+            a.len = self.0 | len;
+        }
+        out.push(a);
+    }
+    #[inline]
+    fn header(self) -> Atom {
+        Atom {
+            at: (self.0 >> 8) & HEADER_MASK,
+            len: (self.0 >> 28) & 3,
+        }
+    }
 }
-pub(crate) const FIXED: u32 = 1 << 31;
-pub(crate) const TX: u32 = u32::MAX;
-pub(crate) const KEY: u32 = u32::MAX - 2;
-const REPEAT: u32 = u32::MAX - 1;
+impl Atom {
+    #[inline]
+    fn field(self) -> bool {
+        self.len & FIELD != 0
+    }
+    #[inline]
+    fn value(self) -> Self {
+        if self.field() {
+            let len = match self.len & 255 {
+                FIELD_TX => TX,
+                FIELD_KEY => KEY,
+                n => n,
+            };
+            Self { at: self.at, len }
+        } else {
+            self
+        }
+    }
+    #[cfg(test)]
+    fn width(self) -> usize {
+        let head = if self.field() {
+            Prefix(self.len).header().len
+        } else {
+            0
+        };
+        let n = self.value().len;
+        (head + if [TX, KEY].contains(&n) { 32 } else { n }) as usize
+    }
+}
+/// Most instructions differ only in their offset. Share the remaining
+/// bits in a direct-mapped table. A collision or a large operand keeps
+/// both original words. This is internal to a prepared block.
+#[derive(Default)]
+struct Program {
+    words: Vec<u32>,
+    tags: Vec<u32>,
+    count: usize,
+}
+const WIDE: u32 = 1 << 31;
+const OFFSET_BITS: u32 = 22;
+const N_TAGS: usize = 1 << (31 - OFFSET_BITS);
+const OFFSET_LIMIT: u32 = 1 << OFFSET_BITS;
+impl Program {
+    fn reserve(&mut self, n: usize) -> Res<()> {
+        if self.tags.is_empty() {
+            self.tags.resize(N_TAGS, REPEAT);
+        }
+        self.words.try_reserve_exact(n).map_err(er)
+    }
+    #[inline]
+    fn push(&mut self, a: Atom) {
+        let k = (a.len.wrapping_mul(0x9e37_79b9) >> (OFFSET_BITS + 1)) as usize;
+        let tag = &mut self.tags[k];
+        if *tag == REPEAT {
+            *tag = a.len;
+        }
+        if *tag == a.len && a.at < OFFSET_LIMIT {
+            self.words.push((k as u32) << OFFSET_BITS | a.at);
+        } else {
+            self.words.extend([WIDE | a.len, a.at]);
+        }
+        self.count += 1;
+    }
+    #[inline]
+    fn take(&self, pos: &mut usize) -> Atom {
+        let word = self.words[*pos];
+        *pos += 1;
+        if word & WIDE == 0 {
+            Atom {
+                at: word & (OFFSET_LIMIT - 1),
+                len: self.tags[(word >> OFFSET_BITS) as usize],
+            }
+        } else {
+            let at = self.words[*pos];
+            *pos += 1;
+            Atom {
+                at,
+                len: word & !WIDE,
+            }
+        }
+    }
+    fn bytes(&self) -> usize {
+        (self.tags.capacity() + self.words.capacity()) * std::mem::size_of::<u32>()
+    }
+}
+/// Identical short template literals can name the same prefix. The
+/// leading 1 distinguishes different lengths, including leading zeroes.
+fn template_value(pool: &mut Vec<u8>, short: &mut IdMap<Atom>, value: &[u8]) -> Res<Atom> {
+    if !(1..=3).contains(&value.len()) {
+        return append(pool, value);
+    }
+    let code = value.iter().fold(1usize, |n, &b| (n << 8) | usize::from(b));
+    Ok(match short.entry(code) {
+        std::collections::hash_map::Entry::Occupied(v) => *v.get(),
+        std::collections::hash_map::Entry::Vacant(v) => *v.insert(append(pool, value)?),
+    })
+}
 #[derive(Clone, Copy)]
 enum Item {
     Value(Atom),
@@ -29,48 +193,41 @@ enum Item {
 #[derive(Clone, Copy)]
 enum Op {
     Value(Atom),
-    Column(usize),
-    Cached(usize),
+    Column(usize, Prefix),
+    Cached(usize, Prefix),
     Child,
 }
 struct Column {
+    last: FieldCache,
     items: Vec<Item>,
     pos: usize,
 }
-#[derive(Clone)]
-pub(crate) struct Doc {
-    pub(crate) start: usize,
-    pub(crate) end: usize,
-    pub(crate) size: usize,
+// Documents are contiguous. The previous end is the next start.
+struct Doc {
+    end: u32,
+    size: u32,
 }
-#[derive(Clone)]
-pub(crate) struct Layout {
-    pub(crate) seq: u32,
-    pub(crate) header: usize,
-    pub(crate) tx: Vec<(usize, usize)>,
-    pub(crate) patches: Vec<(usize, usize)>,
-}
+#[inline]
 fn append(pool: &mut Vec<u8>, value: &[u8]) -> Res<Atom> {
     let at = u32::try_from(pool.len()).map_err(er)?;
     if pool.len().checked_add(value.len()).is_none_or(|n| n > MAX) {
         return Err("arena limit".into());
     }
-    pool.extend(value);
+    pool.extend_from_slice(value);
     Ok(Atom {
         at,
         len: value.len() as u32,
     })
 }
+#[inline]
 fn bytes(pool: &[u8], atom: Atom) -> Res<&[u8]> {
-    pool.get(atom.at as usize..atom.at as usize + (atom.len & !FIXED) as usize)
-        .ok_or("atom extent".into())
+    pool.get(atom.at as usize..atom.at as usize + atom.len as usize)
+        .ok_or_else(|| "atom extent".into())
 }
-/// Hasher for the compiler's field cache, keyed by pairs of small indexes.
-/// SipHash took a quarter of block preparation; the keys come from the block
-/// being read, so a multiplicative mix is enough. Added during integration.
+/// The compiler indexes columns and sparse contexts by integer IDs.
 #[derive(Default, Clone, Copy)]
-struct PairHasher(u64);
-impl std::hash::Hasher for PairHasher {
+struct IdHasher(u64);
+impl std::hash::Hasher for IdHasher {
     fn finish(&self) -> u64 {
         self.0
     }
@@ -86,8 +243,45 @@ impl std::hash::Hasher for PairHasher {
         self.write_u64(n as u64);
     }
 }
-type PairMap<V> = HashMap<(usize, usize), V, std::hash::BuildHasherDefault<PairHasher>>;
-type IdMap = HashMap<usize, usize, std::hash::BuildHasherDefault<PairHasher>>;
+type IdMap<V = usize> = HashMap<usize, V, std::hash::BuildHasherDefault<IdHasher>>;
+
+/// Context identifiers on disk can be sparse. A small dense range
+/// needs just one lookup per field. Keep all other ranges sparse.
+enum FieldCache {
+    Unused,
+    Dense(Vec<Atom>),
+    Sparse(IdMap<Atom>),
+}
+impl FieldCache {
+    fn new(needed: bool, slots: usize, budget: &mut usize) -> Self {
+        if !needed || slots <= 1 {
+            Self::Unused
+        } else if slots <= *budget {
+            *budget -= slots;
+            // REPEAT is a wire token and is resolved before any call to
+            // set. It is never a stored value, even for zero-length fields.
+            Self::Dense(vec![Atom { at: 0, len: REPEAT }; slots])
+        } else {
+            Self::Sparse(IdMap::default())
+        }
+    }
+    fn get(&self, ctx: usize) -> Option<Atom> {
+        match self {
+            Self::Unused => None,
+            Self::Dense(v) => (v[ctx].len != REPEAT).then_some(v[ctx]),
+            Self::Sparse(m) => m.get(&ctx).copied(),
+        }
+    }
+    fn set(&mut self, ctx: usize, a: Atom) {
+        match self {
+            Self::Unused => {}
+            Self::Dense(v) => v[ctx] = a,
+            Self::Sparse(m) => {
+                m.insert(ctx, a);
+            }
+        }
+    }
+}
 /// A stored value appended to the arena without an intermediate copy.
 fn value_append(r: &mut Read<'_>, pool: &mut Vec<u8>) -> Res<Atom> {
     let tag = r.var()?;
@@ -107,40 +301,91 @@ fn value_append(r: &mut Read<'_>, pool: &mut Vec<u8>) -> Res<Atom> {
 }
 /// A ledger as the layout stream describes it, known before any part of the
 /// block is compiled.
-#[derive(Clone)]
 struct Planned {
     seq: u32,
     txs: usize,
     patches: usize,
-    /// Encoded position -> original position, when they differ and the
-    /// stream says how.
-    order: Option<Vec<usize>>,
+    /// Original position to encoded position. Empty for identity or
+    /// before the first canonical hash sort.
+    order: Vec<u32>,
     /// Position of the ledger's first transaction among all of the block's.
     first_tx: usize,
     part: usize,
     /// Header document, once the ledger's part is compiled.
     header_doc: usize,
-    /// `Layout::tx` is in original order.
+    /// The original transaction order is known.
     sorted: bool,
+    /// Complete list previously served, with or without header validation.
+    served: IdList,
+}
+impl Planned {
+    fn recalled_ids(
+        &self,
+        hashes: &[Option<[u8; 32]>],
+        seq: u32,
+        storage: bool,
+    ) -> Option<Vec<[u8; 32]>> {
+        if self.seq != seq
+            || !self.sorted
+            || self.served == IdList::Unread
+            || (storage && self.served != IdList::HeaderChecked)
+        {
+            return None;
+        }
+        let mut ids = Vec::with_capacity(self.txs);
+        for k in 0..self.txs {
+            let at = if storage { self.encoded(k) } else { k };
+            ids.push((*hashes.get(self.first_tx + at)?)?);
+        }
+        Some(ids)
+    }
+
+    // Documents are always consecutive: header, transaction/metadata
+    // pairs, then patch key/value pairs. Keep only the permutation.
+    fn encoded(&self, pos: usize) -> usize {
+        if self.order.is_empty() {
+            pos
+        } else {
+            self.order[pos] as usize
+        }
+    }
+    fn tx_doc(&self, pos: usize) -> usize {
+        self.header_doc + 1 + 2 * self.encoded(pos)
+    }
+    fn patch_doc(&self, pos: usize) -> usize {
+        self.header_doc + 1 + 2 * (self.txs + pos)
+    }
 }
 /// Compressed parts and (offset, length, raw length) of each.
 type Frames = (Vec<u8>, Vec<(usize, usize, usize)>);
+
+/// Header and point reads can reuse a verified part without another
+/// read or decompression.
+struct Projection {
+    near: Box<[projection::Nearby]>,
+    headers: Vec<[u8; HEADER_LEN]>,
+    raw: Vec<u8>,
+}
 /// What compiling a part needs from the shared section.
 struct Shared {
     templates: Vec<Vec<Op>>,
     /// Column key -> dense id used by `Op::Column` / `Op::Cached`.
     dense: IdMap,
+    cached: Vec<bool>,
     dict: Vec<Atom>,
     v3: bool,
     v4: bool,
     v6: bool,
-    auxiliary: bool,
     /// JC06: compressed parts, (offset, length, raw length) of each in
     /// `frames`, and the shared section as their dictionary.
     frames: Vec<u8>,
+    /// Sealed multi-part blocks read compressed parts at this file offset.
+    source: Option<(Arc<std::fs::File>, u64)>,
     spans: Vec<(usize, usize, usize)>,
     parts: Vec<std::ops::Range<usize>>,
     done: Vec<bool>,
+    compiled: usize,
+    projected: IdMap<Projection>,
     dictionary: Option<zstd::dict::DecoderDictionary<'static>>,
     dictionary_bytes: usize,
     /// Block hash and part digests from a seal (`check_parts`).
@@ -149,6 +394,16 @@ struct Shared {
     /// its stored bytes were already found to match in this process, kept by
     /// the pool across preparations (`remember`).
     checked: Option<Arc<[AtomicBool]>>,
+}
+impl Shared {
+    fn release_frames(&mut self) {
+        if self.compiled + self.projected.len() == self.parts.len() {
+            self.frames = Vec::new();
+            self.source = None;
+            self.dictionary = None;
+            self.dictionary_bytes = 0;
+        }
+    }
 }
 /// JC06 frame: the shared section, and every part with its raw size, as
 /// ranges of the frame. `head` ends where the parts begin.
@@ -162,6 +417,11 @@ pub(crate) struct FrameParts {
 /// u32 part count, u64 raw and compressed size of every part, then the
 /// shared section and the parts.
 pub(crate) fn frame_parts(frame: &[u8]) -> Res<FrameParts> {
+    frame_layout(frame, frame.len())
+}
+/// Parse only the size table, checking all ranges against the directory
+/// extent before a file-backed reader uses them.
+pub(crate) fn frame_layout(frame: &[u8], extent: usize) -> Res<FrameParts> {
     fn size(fr: &mut Read<'_>) -> Res<usize> {
         let n = fr.u64()?;
         if n > MAX as u64 {
@@ -175,21 +435,26 @@ pub(crate) fn frame_parts(frame: &[u8]) -> Res<FrameParts> {
     if n == 0 || n > (frame.len() - fr.p) / 16 {
         return Err("part count".into());
     }
-    let mut sizes = vec![];
+    let start = fr.p + 16 * n;
+    let head = start
+        .checked_add(shared_z)
+        .filter(|&v| v <= extent)
+        .ok_or("shared extent")?;
+    let shared = start..head;
+    let mut parts = Vec::with_capacity(n);
+    let mut at = head;
     for _ in 0..n {
-        sizes.push((size(&mut fr)?, size(&mut fr)?));
+        let (raw, z) = (size(&mut fr)?, size(&mut fr)?);
+        let end = at
+            .checked_add(z)
+            .filter(|&v| v <= extent)
+            .ok_or("part extent")?;
+        parts.push((at..end, raw));
+        at = end;
     }
-    let start = fr.p;
-    fr.take(shared_z)?;
-    let shared = start..fr.p;
-    let head = fr.p;
-    let mut parts = vec![];
-    for (raw, z) in sizes {
-        let at = fr.p;
-        fr.take(z)?;
-        parts.push((at..fr.p, raw));
+    if at != extent {
+        return Err("frame extent".into());
     }
-    fr.end()?;
     Ok(FrameParts {
         head,
         shared,
@@ -197,6 +462,46 @@ pub(crate) fn frame_parts(frame: &[u8]) -> Res<FrameParts> {
         parts,
     })
 }
+/// Point reads only. Document numbers are stable for the lifetime of a
+/// prepared block. Never carry these bytes across eviction or a file change.
+/// A first visit records just a hint. A scan cannot displace reused pairs.
+#[derive(Default)]
+struct Points {
+    slots: [Point; 8],
+    bytes: usize,
+}
+#[derive(Default)]
+struct Point {
+    seen: usize,
+    doc: usize,
+    split: usize,
+    pair: Box<[u8]>,
+}
+impl Points {
+    fn slot(doc: usize) -> usize {
+        // Most adjacent transaction documents are two programs apart.
+        ((doc >> 1) ^ (doc >> 5)) % 8
+    }
+
+    fn get(&self, doc: usize) -> Option<(&[u8], &[u8])> {
+        let p = &self.slots[Self::slot(doc)];
+        // Document zero is always a ledger header.
+        (doc != 0 && p.doc == doc).then(|| p.pair.split_at(p.split))
+    }
+
+    fn record(&mut self, doc: usize, tx: &[u8], meta: &[u8]) {
+        let p = &mut self.slots[Self::slot(doc)];
+        if std::mem::replace(&mut p.seen, doc) != doc || tx.len() + meta.len() > PAIR_BYTES {
+            return;
+        }
+        self.bytes -= p.pair.len();
+        p.doc = doc;
+        p.split = tx.len();
+        p.pair = [tx, meta].concat().into_boxed_slice();
+        self.bytes += p.pair.len();
+    }
+}
+
 /// Prepared block: shared literal arena plus flat document instructions.
 /// Preparing does not itself authenticate the archive or recompute ledger roots.
 ///
@@ -205,35 +510,27 @@ pub(crate) fn frame_parts(frame: &[u8]) -> Res<FrameParts> {
 /// read. Ledgers stored in hash order are put back into it only when a whole
 /// ledger is read.
 pub struct Prepared {
-    pub(crate) pool: Vec<u8>,
-    pub(crate) atoms: Vec<Atom>,
-    pub(crate) docs: Vec<Doc>,
-    pub(crate) layout: Vec<Layout>,
-    pub(crate) tree: Vec<Atom>,
-    pub(crate) tree_docs: Vec<(usize, usize)>,
-    pub(crate) plans: Vec<Vec<PlanOp>>,
-    pub(crate) keys: Vec<(u8, Vec<Atom>)>,
-    key_hashes: Vec<Option<[u8; 32]>>,
+    pool: Vec<u8>,
+    atoms: Program,
+    docs: Vec<Doc>,
+    keys: Vec<Key>,
+    tx_count: usize,
     tx_hashes: Vec<Option<[u8; 32]>>,
-    /// The pool's copy of `tx_hashes`, for a sealed JC06 block (`remember`).
-    tx_memo: Option<TxMemo>,
+    points: Points,
     ledgers: Vec<Planned>,
     shared: Box<Shared>,
 }
 struct Compiler<'a> {
-    auxiliary: bool,
     pool: &'a mut Vec<u8>,
     templates: &'a [Vec<Op>],
     local: &'a [usize],
-    shapes: &'a [usize],
-    contexts: &'a [usize],
+    calls: &'a [(usize, usize)],
     columns: &'a mut [Column],
     at: usize,
-    cache: PairMap<Atom>,
-    atoms: &'a mut Vec<Atom>,
+    atoms: &'a mut Program,
     docs: &'a mut Vec<Doc>,
-    tree: &'a mut Vec<Atom>,
-    tree_docs: &'a mut Vec<(usize, usize)>,
+    size: u64,
+    uses_tx: bool,
 }
 impl Compiler<'_> {
     fn column(&self, dense: usize) -> Res<usize> {
@@ -246,44 +543,37 @@ impl Compiler<'_> {
         if depth > 64 {
             return Err("template depth".into());
         }
-        let id = *self.shapes.get(self.at).ok_or("shape exhausted")?;
-        let ctx = self.contexts[self.at];
+        let &(id, ctx) = self.calls.get(self.at).ok_or("shape exhausted")?;
         self.at += 1;
-        if self.auxiliary {
-            self.tree.push(Atom {
-                at: id as u32,
-                len: NODE,
-            });
-        }
         let t = self.templates.get(id).ok_or("template id")?;
         for &op in t {
-            match op {
-                Op::Value(a) => self.atoms.push(Atom {
-                    at: a.at,
-                    len: a.len | FIXED,
-                }),
-                Op::Child => self.visit(depth + 1)?,
-                Op::Cached(k) => {
+            let (prefix, a) = match op {
+                Op::Value(a) => (Prefix(0), a),
+                Op::Child => {
+                    self.visit(depth + 1)?;
+                    continue;
+                }
+                Op::Cached(k, prefix) => {
                     if ctx == 0 {
                         return Err("cached field without context".into());
                     }
-                    let a = *self.cache.get(&(ctx, k)).ok_or("missing cached field")?;
-                    self.atoms.push(a);
-                    if self.auxiliary {
-                        self.tree.push(a);
-                    }
+                    let a = self.columns[self.column(k)?]
+                        .last
+                        .get(ctx)
+                        .ok_or("missing cached field")?;
+                    (prefix, a)
                 }
-                Op::Column(k) => {
+                Op::Column(k, prefix) => {
                     let c = &mut self.columns[self.column(k)?];
                     let item = *c.items.get(c.pos).ok_or("column exhausted")?;
                     c.pos += 1;
                     let a = match item {
                         Item::Value(Atom { len: REPEAT, .. }) => {
-                            *self.cache.get(&(ctx, k)).ok_or("missing repeat")?
+                            c.last.get(ctx).ok_or("missing repeat")?
                         }
                         Item::Value(a) => a,
                         Item::Delta(width, z) => {
-                            let a = *self.cache.get(&(ctx, k)).ok_or("missing delta base")?;
+                            let a = c.last.get(ctx).ok_or("missing delta base")?;
                             if a.len != u32::from(width) {
                                 return Err("context delta width".into());
                             }
@@ -298,45 +588,109 @@ impl Compiler<'_> {
                         }
                     };
                     if ctx != 0 {
-                        self.cache.insert((ctx, k), a);
+                        c.last.set(ctx, a);
                     }
-                    self.atoms.push(a);
-                    if self.auxiliary {
-                        self.tree.push(a);
-                    }
+                    (prefix, a)
                 }
-            }
-            if self.atoms.len() > MAX / 8 {
+            };
+            self.uses_tx |= a.len == TX;
+            let width = if matches!(a.len, TX | KEY) { 32 } else { a.len };
+            // The atom limit bounds this total even on 32-bit targets.
+            self.size += u64::from(prefix.header().len + width);
+            prefix.emit(self.atoms, a);
+            if self.atoms.count > MAX / 8 {
                 return Err("instruction limit".into());
             }
         }
         Ok(())
     }
     fn doc(&mut self) -> Res<usize> {
-        let start = self.atoms.len();
-        let tree_start = self.tree.len();
+        self.size = 0;
+        self.uses_tx = false;
         self.visit(0)?;
-        let end = self.atoms.len();
-        if self.auxiliary {
-            self.tree_docs.push((tree_start, self.tree.len()));
-        }
-        let size = self.atoms[start..end]
-            .iter()
-            .map(|a| {
-                if [TX, KEY].contains(&a.len) {
-                    32
-                } else {
-                    (a.len & !FIXED) as usize
-                }
-            })
-            .sum();
-        if size > MAX {
+        let end = self.atoms.words.len();
+        let size = self.size;
+        if size > MAX as u64 {
             return Err("document size".into());
         }
         let id = self.docs.len();
-        self.docs.push(Doc { start, end, size });
+        // At most two words per instruction, and MAX / 8 instructions.
+        self.docs.push(Doc {
+            end: end as u32,
+            size: size as u32,
+        });
         Ok(id)
     }
+}
+/// A recipe is evaluated at most once. Its four inline arguments occupy the
+/// same space as the computed key, which then replaces it in place.
+enum Key {
+    Recipe {
+        domain: u8,
+        count: u8,
+        args: [Atom; 4],
+    },
+    Resolved([u8; 32]),
+}
+impl Key {
+    fn resolve(&mut self, pool: &[u8]) -> Res<[u8; 32]> {
+        match self {
+            Self::Resolved(hash) => Ok(*hash),
+            Self::Recipe {
+                domain,
+                count,
+                args,
+            } => {
+                let mut pre = [0u8; 2 + 4 * 20];
+                pre[1] = *domain;
+                let mut at = 2;
+                for &v in &args[..*count as usize] {
+                    let arg = bytes(pool, v)?;
+                    pre[at..at + arg.len()].copy_from_slice(arg);
+                    at += arg.len();
+                }
+                let hash = sha512_half(&pre[..at]);
+                *self = Self::Resolved(hash);
+                Ok(hash)
+            }
+        }
+    }
+}
+
+/// Locate the stream following a sealed part's dictionary. A literal
+/// header cannot refer to a dictionary value, so skip each payload without
+/// constructing key recipes or materializing signatures.
+fn skip_dictionary(r: &mut Read<'_>) -> Res<()> {
+    for _ in 0..r.items()? {
+        match r.byte()? {
+            0 => {
+                let tag = r.var()?;
+                let size = match tag {
+                    1 => 64,
+                    t if t & 1 == 0 && t >> 1 <= MAX as u64 => (t >> 1) as usize,
+                    _ => return Err("value tag".into()),
+                };
+                r.take(size)?;
+            }
+            1 => {
+                r.var()?;
+            }
+            2 => {
+                r.byte()?;
+                let n = r.count()?;
+                if n > 4 {
+                    return Err("key args".into());
+                }
+                for _ in 0..n {
+                    if r.count()? == 0 {
+                        r.blob()?;
+                    }
+                }
+            }
+            _ => return Err("dictionary tag".into()),
+        }
+    }
+    Ok(())
 }
 /// Dictionary entries: values, hashes of the block's transactions, and keys
 /// derived from arguments. An id names `base` first, then these entries.
@@ -344,12 +698,12 @@ fn read_dictionary(
     r: &mut Read<'_>,
     pool: &mut Vec<u8>,
     base: &[Atom],
-    keys: &mut Vec<(u8, Vec<Atom>)>,
+    keys: &mut Vec<Key>,
 ) -> Res<Vec<Atom>> {
     let nd = r.items()?;
     let mut dict = Vec::with_capacity(nd);
-    let mut recipes = vec![];
-    for i in 0..nd {
+    let first = keys.len();
+    for _ in 0..nd {
         let atom = match r.byte()? {
             0 => value_append(r, pool)?,
             1 => Atom {
@@ -362,40 +716,48 @@ fn read_dictionary(
                 if n > 4 {
                     return Err("key args".into());
                 }
-                let mut args = vec![];
-                for _ in 0..n {
+                let mut args = [Atom { at: 0, len: 0 }; 4];
+                for arg in &mut args[..n] {
                     let x = r.count()?;
-                    args.push(if x == 0 {
-                        Ok(append(pool, r.blob()?)?)
+                    *arg = if x == 0 {
+                        append(pool, r.blob()?)?
                     } else {
-                        Err(x - 1)
-                    })
+                        // Resolve references once the complete dictionary is available.
+                        Atom {
+                            at: (x - 1) as u32,
+                            len: REPEAT,
+                        }
+                    };
                 }
-                recipes.push((i, domain, args));
-                Atom { at: 0, len: REPEAT }
+                let at = u32::try_from(keys.len()).map_err(er)?;
+                keys.push(Key::Recipe {
+                    domain,
+                    count: n as u8,
+                    args,
+                });
+                Atom { at, len: KEY }
             }
             _ => return Err("dictionary tag".into()),
         };
         dict.push(atom)
     }
-    for (i, domain, args) in recipes {
-        let mut arguments = vec![];
-        for arg in args {
-            let a = match arg {
-                Ok(a) => a,
-                Err(id) if id < base.len() => base[id],
-                Err(id) => *dict.get(id - base.len()).ok_or("key reference")?,
-            };
-            if ![4, 20].contains(&a.len) {
+    for key in &mut keys[first..] {
+        let Key::Recipe { count, args, .. } = key else {
+            return Err("key recipe".into());
+        };
+        for arg in &mut args[..*count as usize] {
+            if arg.len == REPEAT {
+                let id = arg.at as usize;
+                *arg = if id < base.len() {
+                    base[id]
+                } else {
+                    *dict.get(id - base.len()).ok_or("key reference")?
+                };
+            }
+            if ![4, 20].contains(&arg.len) {
                 return Err("key argument is not literal".into());
             }
-            arguments.push(a);
         }
-        dict[i] = Atom {
-            at: keys.len() as u32,
-            len: KEY,
-        };
-        keys.push((domain, arguments));
     }
     Ok(dict)
 }
@@ -414,50 +776,70 @@ fn decompress_frame(frame: &[u8]) -> Res<Vec<u8>> {
 impl std::fmt::Debug for Prepared {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Prepared")
-            .field("ledgers", &self.layout.len())
+            .field("ledgers", &self.ledgers.len())
             .finish_non_exhaustive()
     }
 }
 impl Prepared {
     pub fn parse(frame: &[u8]) -> Res<Self> {
-        let mut p = Self::shared(&decompress_frame(frame)?, true, None)?;
-        p.finish()?;
-        Ok(p)
-    }
-    /// Serving needs flat programs only; encoder inspection trees are optional.
-    pub fn for_read(frame: &[u8]) -> Res<Self> {
         let mut p = Self::open(frame)?;
         p.finish()?;
         Ok(p)
     }
+    /// Eager JC02-JC05 reader. Kept for callers using the original name.
+    pub fn for_read(frame: &[u8]) -> Res<Self> {
+        Self::parse(frame)
+    }
     /// For reading: JC02-JC05 frame, compiled except for the hash order of
     /// ledgers, which is restored when a whole ledger is read.
     pub fn open(frame: &[u8]) -> Res<Self> {
-        Self::shared(&decompress_frame(frame)?, false, None)
+        Self::shared(&decompress_frame(frame)?, None)
     }
-    /// JC06 frame (payload mode 2): `open_parts` compiles no part yet,
-    /// `parse_parts` all of them with inspection trees.
+    /// Open a JC06 frame without compiling its parts.
     pub fn open_parts(frame: &[u8]) -> Res<Self> {
-        Self::parts_frame(frame, false)
+        let l = frame_parts(frame)?;
+        let raw = Self::unpack_shared(frame, &l)?;
+        let frames = frame[l.head..].to_vec();
+        Self::open_layout(&raw, l, frames, 0)
     }
+    /// Eagerly compile all parts and restore original transaction order.
     pub fn parse_parts(frame: &[u8]) -> Res<Self> {
-        let mut p = Self::parts_frame(frame, true)?;
+        let mut p = Self::open_parts(frame)?;
         p.finish()?;
         Ok(p)
     }
-    fn parts_frame(frame: &[u8], auxiliary: bool) -> Res<Self> {
-        let l = frame_parts(frame)?;
+    fn unpack_shared(frame: &[u8], l: &FrameParts) -> Res<Vec<u8>> {
         let raw = zstd::bulk::decompress(&frame[l.shared.clone()], l.shared_raw).map_err(er)?;
         if raw.len() != l.shared_raw {
             return Err("shared section size".into());
         }
-        let base = l.head;
+        Ok(raw)
+    }
+    fn open_layout(raw: &[u8], l: FrameParts, frames: Vec<u8>, skip: usize) -> Res<Self> {
         let spans = l
             .parts
             .iter()
-            .map(|(r, raw)| (r.start - base, r.len(), *raw))
+            .map(|(r, raw)| (r.start - l.head + skip, r.len(), *raw))
             .collect();
-        Self::shared(&raw, auxiliary, Some((frame[base..].to_vec(), spans)))
+        Self::shared(raw, Some((frames, spans)))
+    }
+    /// The pool already checked the header and size table against the seal.
+    /// Keep an owned single-part payload, or read each part from the same
+    /// open file as the directory, including across an atomic file replacement.
+    pub(crate) fn open_stored(
+        payload: Vec<u8>,
+        l: FrameParts,
+        file: &Arc<std::fs::File>,
+        offset: u64,
+    ) -> Res<Self> {
+        let raw = Self::unpack_shared(&payload[1..], &l)?;
+        let head = 1 + l.head;
+        if l.parts.len() == 1 {
+            return Self::open_layout(&raw, l, payload, head);
+        }
+        let mut f = Self::open_layout(&raw, l, Vec::new(), 0)?;
+        f.shared.source = Some((file.clone(), offset + head as u64));
+        Ok(f)
     }
     /// Checks every part against its digest before compiling it: the block
     /// passed the full check when the digests were taken (`pool` seals).
@@ -475,46 +857,138 @@ impl Prepared {
     /// matches sets it. `tx` holds the hashes of the block's transactions by
     /// position; they are taken from it and added to it. Both come from bytes
     /// that matched the seal, so neither is used for a block without one.
-    pub(crate) fn remember(&mut self, checked: Arc<[AtomicBool]>, tx: TxMemo) {
+    pub(crate) fn remember(&mut self, checked: Arc<[AtomicBool]>, tx: Option<TxMemo>) {
         if self.shared.sealed.is_none() {
             return;
         }
         if checked.len() == self.shared.spans.len() + 1 {
             self.shared.checked = Some(checked);
         }
-        if tx.len() == self.tx_hashes.len() {
-            self.tx_memo = Some(tx);
+        if let Some(tx) = tx
+            && self.shared.checked.is_some()
+            && tx.hashes.len() == self.tx_count
+        {
+            // A read of a different ledger in this block should not
+            // invalidate previously served lists. Only move the permutation
+            // and the exact kind of successful read, never document offsets.
+            for (l, old) in self.ledgers.iter_mut().zip(tx.layout) {
+                if old.served != IdList::Unread
+                    && old.sorted
+                    && l.seq == old.seq
+                    && l.first_tx == old.first_tx
+                    && l.txs == old.txs
+                    && l.part == old.part
+                {
+                    l.order = old.order;
+                    l.sorted = true;
+                    l.served = old.served;
+                }
+            }
+            self.tx_hashes = tx.hashes;
         }
     }
-    /// Transactions in the block.
-    pub(crate) fn tx_count(&self) -> usize {
-        self.tx_hashes.len()
+    /// A projection exists only after checking the seal, column and
+    /// sequence. An ID-only RPC also requested a header, but its part
+    /// has already compiled. Borrow a single literal without executing
+    /// arbitrary document programs during eviction.
+    pub(crate) fn verified_headers(&self) -> impl Iterator<Item = &[u8; HEADER_LEN]> {
+        let compiled = self.ledgers.iter().filter_map(|l| {
+            if l.served != IdList::HeaderChecked || !self.shared.done[l.part] {
+                return None;
+            }
+            let (mut pos, end, _) = self.document_range(l.header_doc).ok()?;
+            if pos == end {
+                return None;
+            }
+            let a = self.atoms.take(&mut pos);
+            if pos != end || a.len != HEADER_LEN as u32 {
+                return None;
+            }
+            let h: &[u8; HEADER_LEN] = bytes(&self.pool, a).ok()?.try_into().ok()?;
+            (h[..4] == l.seq.to_be_bytes()).then_some(h)
+        });
+        self.shared
+            .projected
+            .values()
+            .flat_map(|part| &part.headers)
+            .chain(compiled)
     }
-    /// Hash of the transaction at `index`, if this block or an earlier
-    /// preparation of it already computed it.
-    fn known_tx(&mut self, index: usize) -> Res<Option<[u8; 32]>> {
-        let local = *self.tx_hashes.get(index).ok_or("TX hash index")?;
-        if local.is_some() {
-            return Ok(local);
-        }
-        let memo = self
-            .tx_memo
-            .as_ref()
-            .and_then(|m| m.get(index)?.get().copied());
-        if memo.is_some() {
-            self.tx_hashes[index] = memo;
-        }
-        Ok(memo)
+
+    pub(crate) fn recalled_ids(&self, i: usize, seq: u32, storage: bool) -> Option<Vec<[u8; 32]>> {
+        self.ledgers
+            .get(i)?
+            .recalled_ids(&self.tx_hashes, seq, storage)
     }
-    fn keep_tx(&mut self, index: usize, hash: [u8; 32]) {
-        self.tx_hashes[index] = Some(hash);
-        if let Some(m) = self.tx_memo.as_ref().and_then(|m| m.get(index)) {
-            let _ = m.set(hash);
+
+    /// Only a point read that has to compile a checked part can enter
+    /// the pool's small reserve. Warm reads already have a document cache.
+    pub(crate) fn cold_sealed_part(&self, i: usize) -> bool {
+        self.shared.checked.is_some()
+            && self
+                .ledgers
+                .get(i)
+                .is_some_and(|l| !self.shared.done[l.part])
+    }
+
+    pub(crate) fn served_ids(&mut self, i: usize, checked: bool) {
+        if self.shared.checked.is_some() {
+            let seen = &mut self.ledgers[i].served;
+            if checked {
+                *seen = IdList::HeaderChecked;
+            } else if *seen == IdList::Unread {
+                *seen = IdList::Encoded;
+            }
         }
+    }
+
+    pub(crate) fn into_memo(self) -> Option<TxMemo> {
+        self.shared.checked.as_ref()?;
+        if !self.tx_hashes.iter().any(Option::is_some) {
+            return None;
+        }
+        let mut bytes = self.tx_hashes.capacity() * std::mem::size_of::<Option<[u8; 32]>>();
+        let layout = if self.ledgers.iter().any(|l| l.served != IdList::Unread) {
+            bytes += self.layout_bytes();
+            self.ledgers
+        } else {
+            Vec::new()
+        };
+        Some(TxMemo {
+            hashes: self.tx_hashes,
+            layout,
+            bytes,
+        })
+    }
+
+    fn layout_bytes(&self) -> usize {
+        self.ledgers.capacity() * std::mem::size_of::<Planned>()
+            + self
+                .ledgers
+                .iter()
+                .map(|l| l.order.capacity() * std::mem::size_of::<u32>())
+                .sum::<usize>()
+    }
+
+    /// Header projections and many individual index reads need no hashes.
+    /// Reserve the checked layout count only when a program needs them.
+    fn ensure_ids(&mut self) -> Res<()> {
+        if self.tx_hashes.is_empty() {
+            self.tx_hashes
+                .try_reserve_exact(self.tx_count)
+                .map_err(er)?;
+            self.tx_hashes.resize(self.tx_count, None);
+        }
+        Ok(())
+    }
+    fn known_tx(&self, index: usize) -> Res<Option<[u8; 32]>> {
+        self.tx_hashes
+            .get(index)
+            .copied()
+            .ok_or_else(|| "TX hash index".into())
     }
     /// Shared section of `raw`; for JC02-JC05 the single part that follows it is
     /// compiled too, for JC06 `parts` holds the compressed parts.
-    fn shared(raw: &[u8], auxiliary: bool, parts: Option<Frames>) -> Res<Self> {
+    fn shared(raw: &[u8], parts: Option<Frames>) -> Res<Self> {
         let mut r = Read::new(raw);
         let magic = r.take(4)?;
         let v6 = magic == b"JC06";
@@ -540,28 +1014,36 @@ impl Prepared {
         let mut keys = vec![];
         let dict = read_dictionary(&mut r, &mut pool, &[], &mut keys)?;
         let mut templates = vec![];
+        let mut short = IdMap::default();
         let mut dense = IdMap::default();
+        let mut cached = Vec::new();
         for _ in 0..r.items()? {
             let mut t = vec![];
             for _ in 0..r.items()? {
-                t.push(match r.byte()? {
-                    0 => Op::Value(append(&mut pool, r.blob()?)?),
+                let op = match r.byte()? {
+                    0 => Op::Value(template_value(&mut pool, &mut short, r.blob()?)?),
                     tag @ (1 | 3) => {
                         if tag == 3 && !v5 {
                             return Err("template tag".into());
                         }
                         let key = usize::try_from(r.var()?).map_err(er)?;
                         let next = dense.len();
-                        let k = *dense.entry(key).or_insert(next);
+                        let k = *dense.entry(key).or_insert_with(|| {
+                            cached.push(false);
+                            next
+                        });
+                        let prefix = Prefix::take(&mut t);
                         if tag == 1 {
-                            Op::Column(k)
+                            Op::Column(k, prefix)
                         } else {
-                            Op::Cached(k)
+                            cached[k] = true;
+                            Op::Cached(k, prefix)
                         }
                     }
                     2 => Op::Child,
                     _ => return Err("template tag".into()),
-                })
+                };
+                t.push(op);
             }
             templates.push(t)
         }
@@ -593,12 +1075,11 @@ impl Prepared {
             let canonical = v5 && lr.b.get(lr.p) == Some(&2);
             let order = if canonical {
                 lr.byte()?;
-                None
+                Vec::new()
             } else if v5 {
-                Some(read_order(&mut lr, nt)?)
-                    .filter(|o| o.iter().enumerate().any(|(i, &j)| i != j))
+                read_order(&mut lr, nt)?
             } else {
-                None
+                Vec::new()
             };
             let patches = lr.count()?;
             if !plan(&mut planned, patches, total_raw) {
@@ -613,6 +1094,7 @@ impl Prepared {
                 part: 0,
                 header_doc: usize::MAX,
                 sorted: !canonical,
+                served: IdList::Unread,
             });
             first_tx += nt;
         }
@@ -638,64 +1120,31 @@ impl Prepared {
             ranges.push(0..ledgers.len());
         }
         let dictionary = v6.then(|| zstd::dict::DecoderDictionary::copy(raw));
-        let layout = ledgers
-            .iter()
-            .map(|l| Layout {
-                seq: l.seq,
-                header: usize::MAX,
-                tx: vec![],
-                patches: vec![],
-            })
-            .collect();
-        let plans = if auxiliary {
-            templates
-                .iter()
-                .map(|t| {
-                    t.iter()
-                        .map(|op| {
-                            Ok(match op {
-                                Op::Value(a) => PlanOp::Fixed(bytes(&pool, *a)?.to_vec()),
-                                Op::Column(_) | Op::Cached(_) => PlanOp::Value,
-                                Op::Child => PlanOp::Child,
-                            })
-                        })
-                        .collect::<Res<Vec<_>>>()
-                })
-                .collect::<Res<Vec<_>>>()?
-        } else {
-            vec![]
-        };
         let n_parts = ranges.len();
-        // Sized by a count from the layout: fail instead of aborting if the
-        // allocator refuses.
-        let mut tx_hashes = Vec::new();
-        tx_hashes.try_reserve_exact(first_tx).map_err(er)?;
-        tx_hashes.resize(first_tx, None);
         let mut prepared = Self {
             pool,
-            atoms: vec![],
+            atoms: Program::default(),
             docs: vec![],
-            layout,
-            tree: vec![],
-            tree_docs: vec![],
-            plans,
-            key_hashes: vec![None; keys.len()],
             keys,
-            tx_hashes,
-            tx_memo: None,
+            tx_count: first_tx,
+            tx_hashes: Vec::new(),
+            points: Points::default(),
             ledgers,
             shared: Box::new(Shared {
                 templates,
                 dense,
+                cached,
                 dict,
                 v3,
                 v4,
                 v6,
-                auxiliary,
                 frames,
+                source: None,
                 spans,
                 parts: ranges,
                 done: vec![false; n_parts],
+                compiled: 0,
+                projected: IdMap::default(),
                 dictionary_bytes: if v6 { raw.len() } else { 0 },
                 dictionary,
                 sealed: None,
@@ -716,18 +1165,34 @@ impl Prepared {
     }
     /// Parts compiled so far.
     pub fn compiled_parts(&self) -> usize {
-        self.shared.done.iter().filter(|d| **d).count()
+        self.shared.compiled
     }
     fn ledger_part(&mut self, i: usize) -> Res<()> {
         let p = self.ledgers.get(i).ok_or("ledger index")?.part;
         if self.shared.done[p] {
             return Ok(());
         }
+        let bytes = match self.shared.projected.remove(&p) {
+            Some(projection) => projection.raw,
+            None => self.part_bytes(p)?,
+        };
+        self.compile(p, &bytes)
+    }
+    fn part_bytes(&self, p: usize) -> Res<Vec<u8>> {
         let (at, len, raw) = self.shared.spans[p];
+        let mut stored;
+        let compressed = if let Some((file, offset)) = &self.shared.source {
+            stored = vec![0; len];
+            file.read_exact_at(&mut stored, offset + at as u64)
+                .map_err(er)?;
+            &stored[..]
+        } else {
+            self.shared.frames.get(at..at + len).ok_or("part extent")?
+        };
         if let Some((hash, digests)) = &self.shared.sealed {
             let flag = self.shared.checked.as_ref().map(|c| &c[p + 1]);
             if !flag.is_some_and(|f| f.load(Ordering::Acquire)) {
-                if seal_digest(hash, &self.shared.frames[at..at + len]) != digests[p] {
+                if seal_digest(hash, compressed) != digests[p] {
                     return Err("part does not match its seal".into());
                 }
                 if let Some(f) = flag {
@@ -738,27 +1203,29 @@ impl Prepared {
         let bytes = {
             let d = self.shared.dictionary.as_ref().ok_or("journal parts")?;
             let mut z = zstd::bulk::Decompressor::with_prepared_dictionary(d).map_err(er)?;
-            z.decompress(&self.shared.frames[at..at + len], raw)
-                .map_err(er)?
+            z.decompress(compressed, raw).map_err(er)?
         };
         if bytes.len() != raw {
             return Err("part size".into());
         }
-        self.compile(p, &bytes)
+        Ok(bytes)
     }
-    /// Ledger `i` with `Layout::tx` in original order.
+    /// Populate the permutation for a ledger stored in hash order.
     fn sorted(&mut self, i: usize) -> Res<()> {
         self.ledger_part(i)?;
         if self.ledgers[i].sorted {
             return Ok(());
         }
         let l = &self.ledgers[i];
-        let (first, header) = (l.first_tx, l.header_doc);
+        let (first, header, n) = (l.first_tx, l.header_doc, l.txs);
+        self.ensure_ids()?;
         let v6 = self.shared.v6;
-        let mut tx = Vec::with_capacity(self.layout[i].tx.len());
-        for (id, meta) in self.layout[i].tx.clone() {
+        let mut tx = Vec::with_capacity(n);
+        let mut bytes = Vec::new();
+        for k in 0..n {
+            let id = header + 1 + 2 * k;
             // Derived hashes name encoded positions in JC06, original ones before.
-            let index = v6.then(|| first + (id - header - 1) / 2);
+            let index = v6.then_some(first + k);
             let known = match index {
                 Some(k) => self.known_tx(k)?,
                 None => None,
@@ -767,40 +1234,57 @@ impl Prepared {
                 Some(hash) => hash,
                 None => {
                     // TX programs cannot refer to TX-derived hashes (checked when compiled).
-                    let hash = shamap::tx_id(&self.document(id)?);
+                    self.write_document(id, &mut bytes)?;
+                    let hash = shamap::tx_id(&bytes);
                     if let Some(k) = index {
-                        self.keep_tx(k, hash);
+                        self.tx_hashes[k] = Some(hash);
                     }
                     hash
                 }
             };
-            tx.push((hash, id, meta));
+            tx.push((hash, k as u32));
         }
         tx.sort_unstable();
         if tx.windows(2).any(|w| w[0].0 == w[1].0) {
             return Err("canonical TX hash duplicate".into());
         }
         if !v6 {
-            for (k, (hash, _, _)) in tx.iter().enumerate() {
+            for (k, (hash, _)) in tx.iter().enumerate() {
                 self.tx_hashes[first + k] = Some(*hash);
             }
         }
-        self.layout[i].tx = tx.into_iter().map(|(_, id, m)| (id, m)).collect();
+        self.ledgers[i]
+            .order
+            .extend(tx.into_iter().map(|(_, pos)| pos));
         self.ledgers[i].sorted = true;
         Ok(())
     }
     /// Compiles part `p` from its bytes: shapes, contexts and columns.
     fn compile(&mut self, p: usize, raw: &[u8]) -> Res<()> {
+        // A failed part must not shift the boundaries of a later one.
+        let (words, count) = (self.atoms.words.len(), self.atoms.count);
+        let (pool, keys, docs) = (self.pool.len(), self.keys.len(), self.docs.len());
+        let result = self.compile_part(p, raw, None);
+        if result.is_err() {
+            self.atoms.words.truncate(words);
+            self.atoms.count = count;
+            self.pool.truncate(pool);
+            self.keys.truncate(keys);
+            self.docs.truncate(docs);
+        }
+        result
+    }
+    fn compile_part(&mut self, p: usize, raw: &[u8], through: Option<(usize, usize)>) -> Res<()> {
         let sh = &*self.shared;
         let (v3, v4) = (sh.v3, sh.v4);
         let mut r = Read::new(raw);
         let pool = &mut self.pool;
-        pool.reserve(raw.len() / 2);
+        // Reserve once for literal bytes. Underestimating them can
+        // otherwise double the permanent arena mid-part.
+        pool.reserve(raw.len().saturating_mul(4) / 5);
         // A JC06 part starts with its own dictionary; its ids follow the shared ones.
         let local = if sh.v6 {
-            let local = read_dictionary(&mut r, pool, &sh.dict, &mut self.keys)?;
-            self.key_hashes.resize(self.keys.len(), None);
-            local
+            read_dictionary(&mut r, pool, &sh.dict, &mut self.keys)?
         } else {
             vec![]
         };
@@ -814,8 +1298,43 @@ impl Prepared {
         };
         let dict_len = base.len() + local.len();
         let ns = r.count()?;
-        let mut shapes = Vec::with_capacity(ns.min(1_000_000));
-        let mut contexts = vec![];
+        // At least one byte each for the shape and context, even in v3.
+        if ns > (r.b.len() - r.p) / 2 {
+            return Err("count exceeds input".into());
+        }
+        // Each visit needs the template id and context together. Compute
+        // both reservation bounds while decoding the schedule.
+        let part = &sh.parts[p];
+        let range = part.start..through.map_or(part.end, |(i, _)| i + 1);
+        let sizes = |i: usize, l: &Planned| match through {
+            Some((last, take)) if i == last => (take, 0),
+            _ => (l.txs, l.patches),
+        };
+        // One shape per document at a minimum. Validate the count
+        // before reserving storage, including for a short read.
+        let planned_docs = range
+            .clone()
+            .try_fold(0usize, |n, i| {
+                let (txs, patches) = sizes(i, &self.ledgers[i]);
+                txs.checked_add(patches)?
+                    .checked_mul(2)?
+                    .checked_add(1)?
+                    .checked_add(n)
+            })
+            .filter(|&n| n <= ns)
+            .ok_or("document layout count")?;
+        let mut calls = Vec::with_capacity(ns.min(1_000_000));
+        let mut needed = Vec::new();
+        let mut operations = 0usize;
+        let mut slots = 0;
+        let mut record = |id: usize, ctx: usize| -> Res<()> {
+            operations = operations
+                .checked_add(sh.templates.get(id).ok_or("template id")?.len())
+                .ok_or("instruction limit")?;
+            slots = slots.max(ctx.saturating_add(1));
+            calls.push((id, ctx));
+            Ok(())
+        };
         if v3 {
             let mut s = Read::new(r.blob()?);
             let mut c = Read::new(r.blob()?);
@@ -823,27 +1342,36 @@ impl Prepared {
                 return Err("count exceeds input".into());
             }
             let mut prev = 0u64;
-            for _ in 0..ns {
-                shapes.push(s.count()?);
+            let mut selected = ns;
+            if through.is_some() {
+                (selected, needed) = projection::prefix_counts(sh, s.b, planned_docs)?;
+                if selected > ns {
+                    return Err("shape count".into());
+                }
+            }
+            for _ in 0..selected {
+                let id = s.count()?;
                 let z = c.var()?;
                 let d = ((z >> 1) as i64) ^ -((z & 1) as i64);
                 prev = prev.wrapping_add(d as u64);
-                contexts.push(usize::try_from(prev).map_err(er)?);
+                record(id, usize::try_from(prev).map_err(er)?)?;
             }
-            s.end()?;
-            c.end()?;
+            if through.is_none() {
+                s.end()?;
+                c.end()?;
+            }
         } else {
-            if ns > r.b.len() - r.p {
-                return Err("count exceeds input".into());
-            }
             for _ in 0..ns {
-                shapes.push(r.count()?);
-                contexts.push(r.count()?);
+                record(r.count()?, r.count()?)?;
             }
         }
-        let mut columns = vec![];
+        let n_columns = r.items()?;
+        let mut columns = Vec::with_capacity(n_columns.min(sh.dense.len()));
         let mut map = vec![usize::MAX; sh.dense.len()];
-        for _ in 0..r.items()? {
+        // Bound dense storage across the part, regardless of sparse IDs.
+        const MAX_DENSE_SLOTS: usize = 1 << 18;
+        let mut budget = ns.saturating_mul(6).min(MAX_DENSE_SLOTS);
+        for _ in 0..n_columns {
             let key = usize::try_from(r.var()?).map_err(er)?;
             let count = r.count()?;
             let mode = r.byte()?;
@@ -852,6 +1380,19 @@ impl Prepared {
             if mode != 2 && count > c.b.len() {
                 return Err("count exceeds input".into());
             }
+            let all = count;
+            let count = if through.is_some() {
+                let v = sh.dense.get(&key).map_or(0, |&k| needed[k]);
+                if v == 0 {
+                    continue;
+                }
+                if v > all {
+                    return Err("column count".into());
+                }
+                v
+            } else {
+                count
+            };
             let mut items = Vec::with_capacity(count.min(c.b.len()));
             match mode {
                 0 => {
@@ -889,7 +1430,7 @@ impl Prepared {
                 }
                 2 if v4 => {
                     let data = c.take(c.b.len() - c.p)?;
-                    joint::decode_into(data, count, dict_len, |token| {
+                    joint::decode_first(data, all, count, dict_len, |token| {
                         items.push(match token {
                             joint::Scalar::Literal(v) => Item::Value(append(pool, v)?),
                             joint::Scalar::Dictionary(id) => {
@@ -903,7 +1444,9 @@ impl Prepared {
                 }
                 _ => return Err("column mode".into()),
             }
-            c.end()?;
+            if count == all {
+                c.end()?;
+            }
             // A column no template names would stay unread.
             let Some(&d) = sh.dense.get(&key) else {
                 if items.is_empty() {
@@ -915,88 +1458,90 @@ impl Prepared {
                 return Err("duplicate column".into());
             }
             map[d] = columns.len();
-            columns.push(Column { items, pos: 0 });
+            let remember = sh.cached[d]
+                || items.iter().any(|item| {
+                    matches!(
+                        item,
+                        Item::Delta(..) | Item::Value(Atom { len: REPEAT, .. })
+                    )
+                });
+            let last = FieldCache::new(remember, slots, &mut budget);
+            columns.push(Column {
+                items,
+                pos: 0,
+                last,
+            });
         }
         r.end()?;
-        let range = sh.parts[p].clone();
-        let mut atoms = std::mem::take(&mut self.atoms);
-        let mut docs = std::mem::take(&mut self.docs);
-        atoms.reserve(raw.len() / 4);
-        // Every document takes at least one shape, so the layout cannot ask
-        // for more documents than this part has shapes. Checked before the
-        // reservation: the counts come from the layout, not from this part.
-        let planned_docs = self.ledgers[range.clone()]
-            .iter()
-            .try_fold(0usize, |n, l| {
-                l.txs
-                    .checked_add(l.patches)?
-                    .checked_mul(2)?
-                    .checked_add(1)?
-                    .checked_add(n)
-            })
-            .filter(|&n| n <= shapes.len())
-            .ok_or("document layout count")?;
-        docs.try_reserve(planned_docs).map_err(er)?;
-        let mut tree = std::mem::take(&mut self.tree);
-        let mut tree_docs = std::mem::take(&mut self.tree_docs);
+        // A shape contributes one instruction per operation except
+        // child calls. Every non-root shape has exactly one such parent.
+        let added = operations.saturating_sub(
+            calls
+                .len()
+                .checked_sub(planned_docs)
+                .ok_or("document layout count")?,
+        );
+        if added > (MAX / 8).saturating_sub(self.atoms.count) {
+            return Err("instruction limit".into());
+        }
+        // Reserve a little slack for wide operands and uncommon tags.
+        let reserve = (added + added / 16).min(raw.len().saturating_mul(4));
+        self.atoms.reserve(reserve)?;
+        self.docs.try_reserve_exact(planned_docs).map_err(er)?;
         let mut c = Compiler {
-            auxiliary: sh.auxiliary,
             pool,
             templates: &sh.templates,
             local: &map,
-            shapes: &shapes,
-            contexts: &contexts,
+            calls: &calls,
             columns: &mut columns,
             at: 0,
-            cache: PairMap::with_capacity_and_hasher(shapes.len() / 2, Default::default()),
-            atoms: &mut atoms,
-            docs: &mut docs,
-            tree: &mut tree,
-            tree_docs: &mut tree_docs,
+            atoms: &mut self.atoms,
+            docs: &mut self.docs,
+            size: 0,
+            uses_tx: false,
         };
-        let mut built = vec![];
-        let mut tx_ids = vec![];
-        for i in range.clone() {
-            let l = &self.ledgers[i];
-            if l.txs > shapes.len() / 2 {
-                return Err("TX layout count".into());
+        for i in range {
+            let l = &mut self.ledgers[i];
+            let (txs, patches) = sizes(i, l);
+            if through.is_none() && !l.sorted {
+                // Charge the lazy permutation to the block when it is compiled.
+                l.order.try_reserve_exact(l.txs).map_err(er)?;
             }
-            let header = c.doc()?;
-            let mut tx = vec![(0, 0); l.txs];
-            for k in 0..l.txs {
-                let id = c.doc()?;
-                let meta = c.doc()?;
-                tx_ids.push(id);
-                tx[l.order.as_ref().map_or(k, |o| o[k])] = (id, meta);
+            l.header_doc = c.doc()?;
+            for _ in 0..txs {
+                c.doc()?;
+                if c.uses_tx {
+                    return Err("TX depends on TX hash".into());
+                }
+                c.doc()?;
             }
-            let mut patches = vec![];
-            for _ in 0..l.patches {
-                patches.push((c.doc()?, c.doc()?));
+            for _ in 0..patches {
+                c.doc()?;
+                c.doc()?;
             }
-            built.push((header, tx, patches));
         }
-        let unused = c.at != shapes.len() || c.columns.iter().any(|c| c.pos != c.items.len());
-        drop(c);
-        self.atoms = atoms;
-        self.docs = docs;
-        self.tree = tree;
-        self.tree_docs = tree_docs;
-        if unused {
+        if c.at != calls.len() || c.columns.iter().any(|c| c.pos != c.items.len()) {
             return Err("unused programs".into());
         }
-        for &id in &tx_ids {
-            let d = &self.docs[id];
-            if self.atoms[d.start..d.end].iter().any(|a| a.len == TX) {
-                return Err("TX depends on TX hash".into());
-            }
-        }
-        for (i, (header, tx, patches)) in range.zip(built) {
-            self.ledgers[i].header_doc = header;
-            self.layout[i].header = header;
-            self.layout[i].tx = tx;
-            self.layout[i].patches = patches;
+        if through.is_some() {
+            return Ok(());
         }
         self.shared.done[p] = true;
+        self.shared.compiled += 1;
+        self.shared.release_frames();
+        if self.shared.compiled == self.shared.parts.len() {
+            // All programs own their atoms now. A fully compiled block
+            // no longer needs the compressed input or compiler tables.
+            let sh = &mut self.shared;
+            sh.templates = Vec::new();
+            sh.dense = IdMap::default();
+            sh.cached = Vec::new();
+            sh.dict = Vec::new();
+            self.keys.shrink_to_fit();
+            self.docs.shrink_to_fit();
+            self.pool.shrink_to_fit();
+            self.atoms.words.shrink_to_fit();
+        }
         Ok(())
     }
     /// Document of the transaction a derived hash names.
@@ -1015,46 +1560,90 @@ impl Prepared {
             Ok(self.ledgers[i].header_doc + 1 + 2 * k)
         } else {
             self.sorted(i)?;
-            Ok(self.layout[i].tx[k].0)
+            Ok(self.ledgers[i].tx_doc(k))
         }
     }
+    #[inline]
+    fn transaction_id(&mut self, index: usize) -> Res<[u8; 32]> {
+        if let Some(Some(id)) = self.tx_hashes.get(index) {
+            return Ok(*id);
+        }
+        self.compute_id(index)
+    }
+
+    fn compute_id(&mut self, index: usize) -> Res<[u8; 32]> {
+        if index >= self.tx_count {
+            return Err("TX hash index".into());
+        }
+        self.ensure_ids()?;
+        let doc = self.tx_document(index)?;
+        let hash = shamap::tx_id(&self.document(doc)?);
+        self.tx_hashes[index] = Some(hash);
+        Ok(hash)
+    }
+
+    /// Read IDs without materializing metadata. A caller that needs
+    /// hash order can start in storage order, often already sorted.
+    pub(crate) fn tx_ids(&mut self, ledger: usize, storage: bool) -> Res<Vec<[u8; 32]>> {
+        // Compile and check the part even on a memo hit. Restoring the
+        // layout also checks for duplicate IDs in canonical hash order.
+        self.sorted(ledger)?;
+        let l = &self.ledgers[ledger];
+        let (first, n) = (l.first_tx, l.txs);
+        let remap = storage && self.shared.v6 && !l.order.is_empty();
+        let mut ids = Vec::with_capacity(n);
+        for k in 0..n {
+            let i = if remap {
+                self.ledgers[ledger].encoded(k)
+            } else {
+                k
+            };
+            ids.push(self.transaction_id(first + i)?);
+        }
+        Ok(ids)
+    }
+
     fn document(&mut self, id: usize) -> Res<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.write_document(id, &mut bytes)?;
+        Ok(bytes)
+    }
+    fn document_range(&self, id: usize) -> Res<(usize, usize, usize)> {
         let d = self.docs.get(id).ok_or("document index")?;
-        let (start, end, size) = (d.start, d.end, d.size);
-        let mut out = Vec::with_capacity(size);
-        for at in start..end {
-            let a = self.atoms[at];
+        let start = if id == 0 { 0 } else { self.docs[id - 1].end };
+        Ok((start as usize, d.end as usize, d.size as usize))
+    }
+    fn write_document(&mut self, id: usize, out: &mut Vec<u8>) -> Res<()> {
+        self.emit_document(id, out, Self::transaction_id)
+    }
+    #[inline]
+    fn emit_document(
+        &mut self,
+        id: usize,
+        out: &mut Vec<u8>,
+        mut hash: impl FnMut(&mut Self, usize) -> Res<[u8; 32]>,
+    ) -> Res<()> {
+        let (start, end, size) = self.document_range(id)?;
+        out.clear();
+        out.reserve_exact(size);
+        let mut at = start;
+        while at < end {
+            let a = self.atoms.take(&mut at);
+            if a.field() {
+                out.extend(bytes(&self.pool, Prefix(a.len).header())?);
+            }
+            let a = a.value();
             if a.len == TX {
-                let index = a.at as usize;
-                let hash = if let Some(hash) = self.known_tx(index)? {
-                    hash
-                } else {
-                    let doc = self.tx_document(index)?;
-                    let hash = shamap::tx_id(&self.document(doc)?);
-                    self.keep_tx(index, hash);
-                    hash
-                };
-                out.extend(hash)
+                out.extend(hash(self, a.at as usize)?)
             } else if a.len == KEY {
-                let i = a.at as usize;
-                let h = if let Some(h) = self.key_hashes.get(i).ok_or("key id")? {
-                    *h
-                } else {
-                    let (domain, args) = self.keys.get(i).ok_or("key recipe")?;
-                    let mut pre = vec![0, *domain];
-                    for &v in args {
-                        pre.extend(bytes(&self.pool, v)?)
-                    }
-                    let h = sha512_half(&pre);
-                    self.key_hashes[i] = Some(h);
-                    h
-                };
+                let key = self.keys.get_mut(a.at as usize).ok_or("key id")?;
+                let h = key.resolve(&self.pool)?;
                 out.extend(h);
             } else {
                 out.extend(bytes(&self.pool, a)?)
             }
         }
-        Ok(out)
+        Ok(())
     }
     /// Transaction at position `index` of the block, in original order.
     pub fn tx(&mut self, index: usize) -> Res<(Vec<u8>, Vec<u8>)> {
@@ -1063,13 +1652,40 @@ impl Prepared {
             .partition_point(|l| l.first_tx <= index)
             .checked_sub(1)
             .ok_or("TX index")?;
-        let k = index - self.ledgers[i].first_tx;
-        if k >= self.ledgers[i].txs {
+        self.tx_at(i, index - self.ledgers[i].first_tx)
+    }
+    /// Original position within a known ledger. No block-wide search.
+    pub(crate) fn tx_at(&mut self, i: usize, k: usize) -> Res<(Vec<u8>, Vec<u8>)> {
+        if self.txs_in(i).is_none_or(|n| k >= n) {
             return Err("TX index".into());
         }
         self.sorted(i)?;
-        let (t, m) = self.layout[i].tx[k];
-        Ok((self.document(t)?, self.document(m)?))
+        let t = self.ledgers[i].tx_doc(k);
+        if let Some((tx, meta)) = self.points.get(t) {
+            return Ok((tx.to_vec(), meta.to_vec()));
+        }
+        let tx = self.document(t)?;
+        let meta = self.document(t + 1)?;
+        self.points.record(t, &tx, &meta);
+        Ok((tx, meta))
+    }
+    /// Skip a metadata document only if its first field proves a different
+    /// transaction index. Other encodings still use the full reconstruction.
+    fn index_prefix(&self, id: usize) -> Res<Option<u32>> {
+        let (mut pos, end, _) = self.document_range(id)?;
+        if pos == end {
+            return Ok(None);
+        }
+        let a = self.atoms.take(&mut pos);
+        if a.field()
+            && a.value().len == 4
+            && bytes(&self.pool, Prefix(a.len).header())? == [0x20, 0x1c]
+        {
+            return Ok(Some(u32::from_be_bytes(
+                bytes(&self.pool, a.value())?.try_into().map_err(er)?,
+            )));
+        }
+        Ok(None)
     }
     /// Transaction of ledger `ledger` whose metadata has TransactionIndex
     /// `index`, without the rest of the ledger. Ledgers are encoded in
@@ -1083,27 +1699,37 @@ impl Prepared {
             .into_iter()
             .chain((0..n).filter(|&k| k != at));
         for k in tries {
-            let meta = self.document(header + 2 + 2 * k)?;
+            let id = header + 2 + 2 * k;
+            if k != at && self.index_prefix(id)?.is_some_and(|n| n != index) {
+                continue;
+            }
+            if let Some((tx, meta)) = self.points.get(id - 1) {
+                if tx_index(meta) == Some(index) {
+                    return Ok(Some((tx.to_vec(), meta.to_vec())));
+                }
+                continue;
+            }
+            let meta = self.document(id)?;
             if tx_index(&meta) == Some(index) {
-                return Ok(Some((self.document(header + 1 + 2 * k)?, meta)));
+                let tx = self.document(id - 1)?;
+                self.points.record(id - 1, &tx, &meta);
+                return Ok(Some((tx, meta)));
             }
         }
         Ok(None)
     }
     pub fn patch(&mut self, ledger: usize, index: usize) -> Res<([u8; 32], Vec<u8>)> {
         self.ledger_part(ledger)?;
-        let (k, v) = *self
-            .layout
-            .get(ledger)
-            .ok_or("ledger index")?
-            .patches
-            .get(index)
-            .ok_or("patch index")?;
+        let l = &self.ledgers[ledger];
+        if index >= l.patches {
+            return Err("patch index".into());
+        }
+        let k = l.patch_doc(index);
         Ok((
             self.document(k)?
                 .try_into()
                 .map_err(|_| "patch key width")?,
-            self.document(v)?,
+            self.document(k + 1)?,
         ))
     }
     /// Number of ledgers in the block.
@@ -1119,45 +1745,151 @@ impl Prepared {
         self.ledgers.get(index).map(|l| l.txs)
     }
     pub fn row(&mut self, index: usize) -> Res<Row> {
-        self.sorted(index)?;
-        let l = self.layout.get(index).ok_or("ledger index")?.clone();
-        let header = self.document(l.header)?;
-        let mut txs = vec![];
-        let mut patches = vec![];
-        for (t, m) in l.tx {
-            txs.push((self.document(t)?, self.document(m)?));
-        }
-        for (k, v) in l.patches {
-            patches.push((
-                self.document(k)?
+        let mut row = self.row_txs(index)?;
+        let count = self.ledgers[index].patches;
+        row.patches.reserve_exact(count);
+        for k in 0..count {
+            let key = self.ledgers[index].patch_doc(k);
+            row.patches.push((
+                self.document(key)?
                     .try_into()
                     .map_err(|_| "patch key width")?,
-                self.document(v)?,
+                self.document(key + 1)?,
             ));
         }
-        Ok(Row {
-            seq: l.seq,
-            header,
-            txs,
-            patches,
-        })
+        Ok(row)
+    }
+    /// Project the dedicated header column from a part whose digest has just
+    /// been checked. Only accept the simple literal form emitted by the writer.
+    /// Any other shape or representation falls back to the normal compiler.
+    fn header_column(&self, p: usize, raw: &[u8]) -> Res<Vec<[u8; HEADER_LEN]>> {
+        let sh = &self.shared;
+        let header = *sh
+            .dense
+            .get(&(HEADER_COLUMN as usize))
+            .ok_or("header column")?;
+        let mut r = Read::new(raw);
+        skip_dictionary(&mut r)?;
+        let ns = r.count()?;
+        let mut shapes = Read::new(r.blob()?);
+        let contexts = r.blob()?;
+        if ns > shapes.b.len() || ns > contexts.len() {
+            return Err("shape count".into());
+        }
+        // Each shape consumes one node and opens one node per child.
+        // Check the root of each header and the exact column cardinality.
+        // A sealed part has already passed complete document validation.
+        let range = sh.parts[p].clone();
+        let children: Vec<_> = if range.len() > 1 {
+            sh.templates
+                .iter()
+                .map(|t| t.iter().filter(|op| matches!(op, Op::Child)).count())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut skip = 0usize;
+        for l in &self.ledgers[range.clone()] {
+            while skip != 0 {
+                skip -= 1;
+                skip += *children.get(shapes.count()?).ok_or("template id")?;
+            }
+            let t = sh.templates.get(shapes.count()?).ok_or("template id")?;
+            if !matches!(t.as_slice(), [Op::Column(k, Prefix(0))] if *k == header) {
+                return Err("header shape".into());
+            }
+            skip = 2 * (l.txs + l.patches);
+        }
+        for _ in 0..r.items()? {
+            let key = r.var()?;
+            let count = r.count()?;
+            let mode = r.byte()?;
+            let data = r.blob()?;
+            if key != u64::from(HEADER_COLUMN) {
+                continue;
+            }
+            if count != range.len() || count > data.len() / HEADER_LEN {
+                return Err("header encoding".into());
+            }
+            let mut out = Vec::with_capacity(count);
+            match mode {
+                0 => {
+                    let mut values = Read::new(data);
+                    for _ in 0..count {
+                        if values.var()? != 0 || values.var()? != 2 * HEADER_LEN as u64 {
+                            return Err("header literal".into());
+                        }
+                        out.push(values.array::<HEADER_LEN>()?);
+                    }
+                    values.end()?;
+                }
+                2 => joint::decode_into(data, count, 0, |v| {
+                    let joint::Scalar::Literal(bytes) = v else {
+                        return Err("header literal".into());
+                    };
+                    out.push(bytes.try_into().map_err(er)?);
+                    Ok(())
+                })?,
+                _ => return Err("header encoding".into()),
+            }
+            if out
+                .iter()
+                .zip(&self.ledgers[range])
+                .any(|(h, l)| h[..4] != l.seq.to_be_bytes())
+            {
+                return Err("header sequence".into());
+            }
+            return Ok(out);
+        }
+        Err("header column".into())
+    }
+    /// Each projection changes the cache estimate once. Compiling a
+    /// previously projected part replaces its header vector with its program.
+    pub(crate) fn revision(&self) -> (usize, usize) {
+        (
+            2 * self.shared.compiled + self.shared.projected.len(),
+            self.points.bytes + self.tx_hashes.capacity() * std::mem::size_of::<Option<[u8; 32]>>(),
+        )
     }
     /// Header of ledger `index`, without touching its transactions or patches.
     pub fn header(&mut self, index: usize) -> Res<Vec<u8>> {
-        self.ledger_part(index)?;
-        let h = self.layout.get(index).ok_or("ledger index")?.header;
-        self.document(h)
+        let p = self.ledgers.get(index).ok_or("ledger index")?.part;
+        if !self.shared.done[p] && self.shared.checked.is_some() {
+            let i = index - self.shared.parts[p].start;
+            if let Some(projection) = self.shared.projected.get(&p) {
+                return Ok(projection.headers[i].to_vec());
+            }
+            let raw = self.part_bytes(p)?;
+            if let Ok(headers) = self.header_column(p, &raw) {
+                let result = headers[i].to_vec();
+                self.shared.projected.insert(
+                    p,
+                    Projection {
+                        headers,
+                        raw,
+                        near: Box::default(),
+                    },
+                );
+                self.shared.release_frames();
+                return Ok(result);
+            }
+            self.compile(p, &raw)?;
+        } else {
+            self.ledger_part(index)?;
+        }
+        self.document(self.ledgers[index].header_doc)
     }
     /// Ledger `index` with its transactions but without patches (left empty):
     /// readers that serve transactions don't pay for state changes.
     pub fn row_txs(&mut self, index: usize) -> Res<Row> {
         self.sorted(index)?;
-        let l = self.layout.get(index).ok_or("ledger index")?;
-        let (seq, h, tx) = (l.seq, l.header, l.tx.clone());
+        let l = &self.ledgers[index];
+        let (seq, h, n) = (l.seq, l.header_doc, l.txs);
         let header = self.document(h)?;
-        let mut txs = Vec::with_capacity(tx.len());
-        for (t, m) in tx {
-            txs.push((self.document(t)?, self.document(m)?));
+        let mut txs = Vec::with_capacity(n);
+        for k in 0..n {
+            let t = self.ledgers[index].tx_doc(k);
+            txs.push((self.document(t)?, self.document(t + 1)?));
         }
         Ok(Row {
             seq,
@@ -1166,49 +1898,65 @@ impl Prepared {
             patches: Vec::new(),
         })
     }
+    /// IDs paired with the returned rows, even when encoded positions,
+    /// original positions and TransactionIndex are three different orders.
+    pub(crate) fn row_with_ids(&mut self, i: usize) -> Res<(Row, Vec<[u8; 32]>)> {
+        let row = self.row_txs(i)?;
+        self.ensure_ids()?;
+        let first = self.ledgers[i].first_tx;
+        let mut ids = Vec::with_capacity(row.txs.len());
+        for (k, (tx, _)) in row.txs.iter().enumerate() {
+            let slot = first
+                + if self.shared.v6 {
+                    self.ledgers[i].encoded(k)
+                } else {
+                    k
+                };
+            let hash = if let Some(id) = self.known_tx(slot)? {
+                id
+            } else {
+                let id = shamap::tx_id(tx);
+                self.tx_hashes[slot] = Some(id);
+                id
+            };
+            ids.push(hash);
+        }
+        Ok((row, ids))
+    }
     pub fn all_rows(&mut self) -> Res<Vec<Row>> {
-        (0..self.layout.len()).map(|i| self.row(i)).collect()
+        (0..self.ledgers.len()).map(|i| self.row(i)).collect()
     }
     pub fn memory_bytes(&self) -> usize {
-        self.tree.capacity() * 8
-            + self.tree_docs.capacity() * 16
-            + self
-                .plans
-                .iter()
-                .map(|p| {
-                    p.capacity() * 32
-                        + p.iter()
-                            .map(|op| match op {
-                                PlanOp::Fixed(v) => v.capacity(),
-                                _ => 0,
-                            })
-                            .sum::<usize>()
-                })
-                .sum::<usize>()
-            + self
-                .keys
-                .iter()
-                .map(|(_, v)| 24 + v.capacity() * 8)
-                .sum::<usize>()
-            + self.key_hashes.capacity() * 33
+        // Include retained tables while later parts can still need them.
+        // Map capacities and the decoder dictionary are estimates.
+        let sh = &self.shared;
+        std::mem::size_of::<Self>()
+            + std::mem::size_of::<Shared>()
+            + sh.spans.capacity() * std::mem::size_of::<(usize, usize, usize)>()
+            + sh.parts.capacity() * std::mem::size_of::<std::ops::Range<usize>>()
+            + sh.done.capacity() * std::mem::size_of::<bool>()
+            + sh.dict.capacity() * std::mem::size_of::<Atom>()
+            + sh.cached.capacity()
+            + sh.dense.capacity() * (std::mem::size_of::<(usize, usize)>() + 1)
+            + sh.projected.capacity() * (std::mem::size_of::<(usize, Projection)>() + 1)
+            + sh.sealed.as_ref().map_or(0, |(_, ds)| ds.capacity() * 32)
+            + self.points.bytes
+            + self.keys.capacity() * std::mem::size_of::<Key>()
             + self.pool.capacity()
-            + self.atoms.capacity() * std::mem::size_of::<Atom>()
+            + self.atoms.bytes()
             + self.docs.capacity() * std::mem::size_of::<Doc>()
             + self.tx_hashes.capacity() * std::mem::size_of::<Option<[u8; 32]>>()
-            + self.ledgers.capacity() * std::mem::size_of::<Planned>()
-            + self.shared.frames.capacity()
-            + self.shared.dictionary_bytes
-            + self
-                .shared
-                .templates
-                .iter()
-                .map(|t| 24 + t.capacity() * 16)
+            + self.layout_bytes()
+            + sh.frames.capacity()
+            + sh.projected
+                .values()
+                .map(|v| v.headers.capacity() * HEADER_LEN + v.raw.capacity() + v.extra_bytes())
                 .sum::<usize>()
-            + self.layout.capacity() * std::mem::size_of::<Layout>()
-            + self
-                .layout
+            + sh.dictionary_bytes
+            + sh.templates.capacity() * std::mem::size_of::<Vec<Op>>()
+            + sh.templates
                 .iter()
-                .map(|l| (l.tx.capacity() + l.patches.capacity()) * 16)
+                .map(|t| t.capacity() * std::mem::size_of::<Op>())
                 .sum::<usize>()
     }
 }
@@ -1237,38 +1985,322 @@ fn plan(planned: &mut usize, n: usize, total_raw: usize) -> bool {
         _ => false,
     }
 }
-/// Encoded-position -> original-position permutation, checked before document compilation.
-fn read_order(r: &mut Read<'_>, n: usize) -> Res<Vec<usize>> {
+/// Check the on-disk permutation and invert it while reading, using
+/// the output itself to reject repeated positions. Counts are bounded by MAX.
+fn read_order(r: &mut Read<'_>, n: usize) -> Res<Vec<u32>> {
     match r.byte()? {
-        0 => Ok((0..n).collect()),
+        0 => Ok(Vec::new()),
         1 => {
             if n > r.b.len() - r.p {
                 return Err("permutation count".into());
             }
-            let mut seen = vec![false; n];
-            let mut out = Vec::with_capacity(n);
-            for _ in 0..n {
-                let i = r.count()?;
-                if i >= n || seen[i] {
+            let mut order = vec![u32::MAX; n];
+            let mut identity = true;
+            for encoded in 0..n {
+                let pos = r.count()?;
+                if pos >= n || order[pos] != u32::MAX {
                     return Err("invalid permutation".into());
                 }
-                seen[i] = true;
-                out.push(i);
+                order[pos] = encoded as u32;
+                identity &= pos == encoded;
             }
-            Ok(out)
+            Ok(if identity { Vec::new() } else { order })
         }
         _ => Err("permutation mode".into()),
     }
 }
 #[cfg(test)]
-mod order_tests {
+mod tests {
     use super::*;
+    #[test]
+    fn a_point_read_defers_the_hash_table_until_a_hash_is_needed() {
+        let tx = vec![0x12, 0, 0, 0x24, 0, 0, 0, 1];
+        let meta = vec![0x20, 0x1c, 0, 0, 0, 0, 0xf8, 0xf1, 3, 0x10, 0];
+        let row = Row {
+            seq: 22,
+            header: vec![0x24, 0, 0, 0, 22],
+            txs: vec![(tx.clone(), meta)],
+            patches: vec![],
+        };
+        let (frame, _) = encode_block(
+            std::slice::from_ref(&row),
+            Options {
+                joint: true,
+                adaptive: true,
+                chronological: true,
+                part_raw: 600,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut block = Prepared::open_parts(&frame).unwrap();
+        assert_eq!(block.tx_count, 1);
+        assert_eq!(block.tx_hashes.capacity(), 0);
+        assert_eq!(block.tx_with_index(0, 0).unwrap().as_ref(), row.txs.first());
+        assert_eq!(block.header(0).unwrap(), row.header);
+        assert_eq!(block.tx_hashes.capacity(), 0);
+        let before = block.memory_bytes();
+        let ids = vec![shamap::tx_id(&tx)];
+        assert_eq!(block.tx_ids(0, true).unwrap(), ids);
+        assert!(block.memory_bytes() >= before + std::mem::size_of::<Option<[u8; 32]>>());
+        assert_eq!(block.tx_ids(0, false).unwrap(), ids);
+        assert!(block.transaction_id(1).is_err());
+    }
+
+    #[test]
+    fn point_reads_admit_on_reuse_and_account_for_collisions() {
+        let mut points = Points::default();
+        let (doc, other) = (1, 17);
+        assert_eq!(Points::slot(doc), Points::slot(other));
+        points.record(doc, b"tx", b"meta");
+        assert_eq!(points.bytes, 0);
+        assert_eq!(points.get(doc), None);
+        points.record(doc, b"tx", b"meta");
+        assert_eq!(points.bytes, 6);
+        let first = Some((&b"tx"[..], &b"meta"[..]));
+        assert_eq!(points.get(doc), first);
+        points.record(other, b"x", b"");
+        assert_eq!(points.get(doc), first);
+        assert_eq!(points.get(other), None);
+        points.record(other, b"x", b"");
+        assert_eq!(points.bytes, 1);
+        assert_eq!(points.get(doc), None);
+        assert_eq!(points.get(other), Some((&b"x"[..], &b""[..])));
+        for _ in 0..3 {
+            points.record(doc, &[1; 4096], &[0]);
+        }
+        assert_eq!(points.get(doc), None);
+        assert_eq!(points.bytes, 1);
+    }
+
+    #[test]
+    fn field_cache_falls_back_when_the_range_is_sparse_or_over_budget() {
+        let mut budget = 6;
+        let mut dense = FieldCache::new(true, 5, &mut budget);
+        assert!(matches!(dense, FieldCache::Dense(_)));
+        assert_eq!(budget, 1);
+        let mut sparse = FieldCache::new(true, usize::MAX, &mut budget);
+        assert!(matches!(sparse, FieldCache::Sparse(_)));
+        let none = FieldCache::new(false, 5, &mut budget);
+        assert!(matches!(none, FieldCache::Unused));
+        assert_eq!(budget, 1);
+        assert!(dense.get(4).is_none());
+        dense.set(3, Atom { at: 0, len: 0 });
+        assert_eq!(dense.get(3).unwrap().len, 0);
+        dense.set(4, Atom { at: 11, len: 4 });
+        sparse.set(usize::MAX, Atom { at: 22, len: 8 });
+        sparse.set(4, Atom { at: 33, len: 8 });
+        assert_eq!(dense.get(4).unwrap().at, 11);
+        assert_eq!(sparse.get(4).unwrap().at, 33);
+        assert_eq!(sparse.get(usize::MAX).unwrap().at, 22);
+        assert!(sparse.get(5).is_none());
+    }
+
+    #[test]
+    fn key_arguments_resolve_forward_references_and_reject_non_literals() {
+        // Two entries. The key takes entry 1 and an inline four-byte argument.
+        let mut data = vec![2, 2, 0x72, 2, 2, 0, 4, 1, 2, 3, 4, 0, 40];
+        data.extend([7; 20]);
+        let mut pool = Vec::new();
+        let mut keys = Vec::new();
+        let mut reader = Read::new(&data);
+        skip_dictionary(&mut reader).unwrap();
+        reader.end().unwrap();
+        for n in 0..data.len() {
+            assert!(skip_dictionary(&mut Read::new(&data[..n])).is_err());
+        }
+        let entries = read_dictionary(&mut Read::new(&data), &mut pool, &[], &mut keys).unwrap();
+        assert_eq!(entries[0].len, KEY);
+        let Key::Recipe { count, args, .. } = &keys[0] else {
+            panic!("key already resolved")
+        };
+        assert_eq!(*count, 2);
+        assert_eq!(bytes(&pool, args[0]).unwrap(), &[7; 20]);
+        assert_eq!(bytes(&pool, args[1]).unwrap(), &[1, 2, 3, 4]);
+        let expected = sha512_half(&[&[0, 0x72][..], &[7; 20], &[1, 2, 3, 4]].concat());
+        assert_eq!(keys[0].resolve(&pool).unwrap(), expected);
+        assert_eq!(keys[0].resolve(&[]).unwrap(), expected);
+        for wrong in [1, 3] {
+            data[4] = wrong;
+            assert!(read_dictionary(&mut Read::new(&data), &mut vec![], &[], &mut vec![]).is_err());
+        }
+        data[3] = 5;
+        assert!(read_dictionary(&mut Read::new(&data), &mut vec![], &[], &mut vec![]).is_err());
+    }
+
+    #[test]
+    fn folded_headers_preserve_the_value_and_fall_back_on_large_literals() {
+        for width in 1..=3 {
+            for offset in [0, HEADER_MASK / 2, HEADER_MASK, HEADER_MASK + 1] {
+                for len in [0, 4, 32, 253, 254, 255, 256, MAX as u32, TX, KEY] {
+                    let h = Atom {
+                        at: offset,
+                        len: width,
+                    };
+                    let a = Atom { at: 7, len };
+                    let mut template = vec![Op::Value(h)];
+                    let prefix = Prefix::take(&mut template);
+                    let mut program = Program::default();
+                    program.reserve(2).unwrap();
+                    if !template.is_empty() {
+                        program.push(h);
+                    }
+                    prefix.emit(&mut program, a);
+                    let mut pos = 0;
+                    let ops: Vec<_> = (0..program.count).map(|_| program.take(&mut pos)).collect();
+                    assert_eq!(pos, program.words.len());
+                    let encoded = *ops.last().unwrap();
+                    assert_eq!((encoded.value().at, encoded.value().len), (7, len));
+                    let got = if encoded.field() {
+                        Prefix(encoded.len).header()
+                    } else {
+                        ops[0]
+                    };
+                    assert_eq!((got.at, got.len), (offset, width));
+                    assert_eq!(
+                        ops.iter().map(|x| x.width()).sum::<usize>(),
+                        width as usize + a.width()
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn mixed_width_program_keeps_colliding_tags_and_full_offsets() {
+        let mut program = Program::default();
+        program.reserve(8192).unwrap();
+        let mut expected = Vec::new();
+        for len in (0..4096).chain([MAX as u32, TX, KEY, WIDE - 1]) {
+            for at in [1, OFFSET_LIMIT - 1, OFFSET_LIMIT, u32::MAX] {
+                program.push(Atom { at, len });
+                expected.push((at, len));
+            }
+        }
+        assert_eq!(program.count, expected.len());
+        assert!(program.words.len() > program.count && program.words.len() < 2 * program.count);
+        let mut pos = 0;
+        for pair in expected {
+            let a = program.take(&mut pos);
+            assert_eq!((a.at, a.len), pair);
+        }
+        assert_eq!(pos, program.words.len());
+    }
+    #[test]
+    fn file_table_checks_the_complete_frame_extent() {
+        let mut frame = Vec::new();
+        frame.extend(3u64.to_le_bytes());
+        frame.extend(2u64.to_le_bytes());
+        frame.extend(1u32.to_le_bytes());
+        frame.extend(5u64.to_le_bytes());
+        frame.extend(4u64.to_le_bytes());
+        let size = frame.len() + 6;
+        for n in 0..frame.len() {
+            assert!(frame_layout(&frame[..n], size).is_err());
+        }
+        assert!(frame_layout(&frame, size - 1).is_err());
+        assert!(frame_layout(&frame, size + 1).is_err());
+        let l = frame_layout(&frame, size).unwrap();
+        assert_eq!(l.shared, 36..38);
+        assert_eq!(l.parts, vec![(38..42, 5)]);
+    }
+    #[test]
+    fn a_complete_block_can_drop_the_compiler_and_still_serve_each_part() {
+        let rows: Vec<_> = (1..=4u32)
+            .map(|seq| {
+                let mut header = vec![0x24];
+                header.extend(seq.to_be_bytes());
+                Row {
+                    seq,
+                    header,
+                    txs: vec![],
+                    patches: vec![],
+                }
+            })
+            .collect();
+        let (frame, stats) = encode_block(
+            &rows,
+            Options {
+                joint: true,
+                chronological: true,
+                split_shapes: true,
+                part_raw: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(stats.parts, rows.len());
+        let mut f = Prepared::open_parts(&frame).unwrap();
+        assert_eq!(f.header(2).unwrap(), rows[2].header);
+        assert_eq!(f.compiled_parts(), 1);
+        assert!(!f.shared.frames.is_empty() && f.shared.dictionary.is_some());
+        // Stop after emitting the first field. A partial attempt must
+        // not shift the start of the next successfully decoded document.
+        let raw = f.part_bytes(0).unwrap();
+        let state = (
+            f.atoms.words.len(),
+            f.atoms.count,
+            f.docs.len(),
+            f.pool.len(),
+        );
+        let column = f.shared.dense[&(HEADER_COLUMN as usize)];
+        let template = f
+            .shared
+            .templates
+            .iter()
+            .position(|t| matches!(t.as_slice(), [Op::Column(k, _)] if *k == column))
+            .unwrap();
+        f.shared.templates[template].push(Op::Child);
+        assert_eq!(f.compile(0, &raw).unwrap_err(), "shape exhausted");
+        assert_eq!(
+            state,
+            (
+                f.atoms.words.len(),
+                f.atoms.count,
+                f.docs.len(),
+                f.pool.len()
+            )
+        );
+        f.shared.templates[template].pop();
+        assert_eq!(f.all_rows().unwrap(), rows);
+        assert_eq!(f.compiled_parts(), stats.parts);
+        assert_eq!(f.shared.frames.capacity(), 0);
+        assert!(f.shared.dictionary.is_none());
+        assert!(
+            f.shared.templates.is_empty() && f.shared.dict.is_empty() && f.shared.dense.is_empty()
+        );
+        let bytes = f.memory_bytes();
+        for (i, row) in rows.iter().enumerate().rev() {
+            assert_eq!(f.row(i).unwrap(), *row);
+        }
+        assert_eq!(f.memory_bytes(), bytes);
+    }
+
+    #[test]
+    fn varints_keep_the_same_size_and_truncation_checks() {
+        for value in [0, 1, 127, 128, 255, 16383, 16384, u32::MAX as u64, u64::MAX] {
+            let mut b = vec![];
+            put(&mut b, value);
+            for i in 0..b.len() {
+                assert!(Read::new(&b[..i]).var().is_err());
+            }
+            let mut r = Read::new(&b);
+            assert_eq!(r.var().unwrap(), value);
+            r.end().unwrap();
+        }
+        let mut bad = [0xff; 10];
+        bad[9] = 2;
+        assert!(Read::new(&bad).var().is_err());
+    }
+
     #[test]
     fn permutation_validation() {
         assert_eq!(
             read_order(&mut Read::new(&[1, 2, 0, 1]), 3).unwrap(),
-            vec![2, 0, 1]
+            vec![1, 2, 0]
         );
+        for seq in [&[0][..], &[1, 0, 1, 2]] {
+            assert!(read_order(&mut Read::new(seq), 3).unwrap().is_empty());
+        }
         for b in [&[1, 0, 0, 2][..], &[1, 0, 1, 3], &[1, 0, 1], &[2]] {
             assert!(read_order(&mut Read::new(b), 3).is_err());
         }

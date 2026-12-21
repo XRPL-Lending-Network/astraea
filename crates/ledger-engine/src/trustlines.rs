@@ -47,13 +47,13 @@ const IOU_MAX: Iou = Iou {
 struct Side {
     issuer: [u8; 20],
     limit: Iou,
-    /// The limit as it is in the object, for transactions that repeat it.
-    value: String,
+    quality_in: u32,
+    quality_out: u32,
 }
 
 /// A trust line as Clio reads it from a `RippleState`.
 struct Line {
-    currency: String,
+    currency: [u8; 20],
     balance: Iou,
     low: Side,
     high: Side,
@@ -61,7 +61,7 @@ struct Line {
 }
 
 /// An issued amount as stored (48 bytes): the amount, currency and issuer.
-fn raw_iou(v: &[u8]) -> Option<(Iou, &[u8], [u8; 20])> {
+fn raw_iou(v: &[u8]) -> Option<(Iou, [u8; 20], [u8; 20])> {
     if v.len() != 48 || v[0] & 0x80 == 0 {
         return None;
     }
@@ -75,7 +75,11 @@ fn raw_iou(v: &[u8]) -> Option<(Iou, &[u8], [u8; 20])> {
     } else {
         iou(neg, u128::from(m), e)?
     };
-    Some((amount, &v[8..28], v[28..48].try_into().ok()?))
+    Some((
+        amount,
+        v[8..28].try_into().ok()?,
+        v[28..48].try_into().ok()?,
+    ))
 }
 
 /// The object's LedgerEntryType, read from its first fields.
@@ -94,39 +98,40 @@ impl Line {
         use witness_core::stobject::types;
         let broken = |f: &str| corrupt(key, &format!("trust line without a valid {f}"));
         let (mut balance, mut low, mut high, mut flags) = (None, None, None, 0u64);
-        for f in stobject::fields(data).map_err(|e| corrupt(key, &e.to_string()))? {
+        // Quality fields 16..19 are HighQualityIn, HighQualityOut,
+        // LowQualityIn and LowQualityOut, in that order.
+        let mut quality = [0; 4];
+        stobject::visit(data, |path, f| {
+            if !path.is_empty() {
+                return;
+            }
             match (f.id.type_code, f.id.field_code) {
-                (types::UINT32, 2) => {
-                    flags = u64::from(u32::from_be_bytes(
-                        f.value.try_into().map_err(|_| broken("Flags"))?,
-                    ));
+                (types::UINT32, 2) => flags = u64::from(stobject::u32_of(f.value).unwrap_or(0)),
+                (types::UINT32, n @ 16..=19) => {
+                    quality[usize::from(n - 16)] = stobject::u32_of(f.value).unwrap_or(0)
                 }
-                (types::AMOUNT, 2) => {
-                    balance = Some(raw_iou(f.value).ok_or_else(|| broken("Balance"))?)
-                }
-                (types::AMOUNT, 6) => {
-                    low = Some(raw_iou(f.value).ok_or_else(|| broken("LowLimit"))?)
-                }
-                (types::AMOUNT, 7) => {
-                    high = Some(raw_iou(f.value).ok_or_else(|| broken("HighLimit"))?)
-                }
+                (types::AMOUNT, 2) => balance = raw_iou(f.value),
+                (types::AMOUNT, 6) => low = raw_iou(f.value),
+                (types::AMOUNT, 7) => high = raw_iou(f.value),
                 _ => {}
             }
-        }
+        })
+        .map_err(|e| corrupt(key, &e.to_string()))?;
         let (balance, currency, _) = balance.ok_or_else(|| broken("Balance"))?;
-        let side = |s: Option<(Iou, &[u8], [u8; 20])>, f: &str| -> Res<Side> {
+        let side = |s: Option<(Iou, [u8; 20], [u8; 20])>, f: &str, offset: usize| -> Res<Side> {
             let (limit, _, issuer) = s.ok_or_else(|| broken(f))?;
             Ok(Side {
                 issuer,
                 limit,
-                value: text(limit),
+                quality_in: quality[offset],
+                quality_out: quality[offset + 1],
             })
         };
         Ok(Line {
-            currency: xrpl_json::currency(currency),
+            currency,
             balance,
-            low: side(low, "LowLimit")?,
-            high: side(high, "HighLimit")?,
+            low: side(low, "LowLimit", 2)?,
+            high: side(high, "HighLimit", 0)?,
             flags,
         })
     }
@@ -156,7 +161,22 @@ impl Line {
             Ok(Side {
                 issuer,
                 limit,
-                value: o.get("value").and_then(Value::as_str).unwrap_or("0").into(),
+                quality_in: u32_field(
+                    node,
+                    if f == "LowLimit" {
+                        "LowQualityIn"
+                    } else {
+                        "HighQualityIn"
+                    },
+                ) as u32,
+                quality_out: u32_field(
+                    node,
+                    if f == "LowLimit" {
+                        "LowQualityOut"
+                    } else {
+                        "HighQualityOut"
+                    },
+                ) as u32,
             })
         };
         let (balance, b) = amount("Balance")?;
@@ -164,14 +184,82 @@ impl Line {
             currency: b
                 .get("currency")
                 .and_then(Value::as_str)
-                .ok_or_else(|| broken("Balance"))?
-                .to_owned(),
+                .and_then(crate::api::currency_code)
+                .ok_or_else(|| broken("Balance"))?,
             balance,
             low: side("LowLimit")?,
             high: side("HighLimit")?,
             flags: u32_field(node, "Flags"),
         })
     }
+}
+
+/// One trust line as seen by the account that requested account_lines.
+pub(crate) fn account_line(
+    key: &[u8; 32],
+    data: &[u8],
+    account: &[u8; 20],
+    peer: Option<&[u8; 20]>,
+    ignore_default: bool,
+) -> Res<Option<Value>> {
+    const LOW_RESERVE: u64 = 0x0001_0000;
+    const HIGH_RESERVE: u64 = 0x0002_0000;
+    const LOW_AUTH: u64 = 0x0004_0000;
+    const HIGH_AUTH: u64 = 0x0008_0000;
+    const LOW_DEEP_FREEZE: u64 = 0x0200_0000;
+    const HIGH_DEEP_FREEZE: u64 = 0x0400_0000;
+
+    let line = Line::from_raw(key, data)?;
+    let flags = line.flags;
+    let view_lowest = line.low.issuer == *account;
+    let (mine, other, balance, reserve) = if view_lowest {
+        (&line.low, &line.high, line.balance, LOW_RESERVE)
+    } else {
+        (&line.high, &line.low, negate(line.balance), HIGH_RESERVE)
+    };
+    if (ignore_default && flags & reserve == 0) || peer.is_some_and(|p| *p != other.issuer) {
+        return Ok(None);
+    }
+    let mut l = Map::new();
+    l.insert(
+        "account".into(),
+        Value::String(xrpl_json::account(&other.issuer)),
+    );
+    l.insert("balance".into(), Value::String(text(balance)));
+    l.insert(
+        "currency".into(),
+        Value::String(xrpl_json::currency(&line.currency)),
+    );
+    l.insert("limit".into(), Value::String(text(mine.limit)));
+    l.insert("limit_peer".into(), Value::String(text(other.limit)));
+    l.insert("quality_in".into(), json!(mine.quality_in));
+    l.insert("quality_out".into(), json!(mine.quality_out));
+    let side = |lo: u64, hi: u64| if view_lowest { (lo, hi) } else { (hi, lo) };
+    for (name, peer_name, lo, hi) in [
+        (
+            "no_ripple",
+            "no_ripple_peer",
+            LSF_LOW_NO_RIPPLE,
+            LSF_HIGH_NO_RIPPLE,
+        ),
+        ("authorized", "peer_authorized", LOW_AUTH, HIGH_AUTH),
+        ("freeze", "freeze_peer", LSF_LOW_FREEZE, LSF_HIGH_FREEZE),
+        (
+            "deep_freeze",
+            "deep_freeze_peer",
+            LOW_DEEP_FREEZE,
+            HIGH_DEEP_FREEZE,
+        ),
+    ] {
+        let (mine, theirs) = side(lo, hi);
+        if flags & mine != 0 {
+            l.insert(name.into(), json!(true));
+        }
+        if flags & theirs != 0 {
+            l.insert(peer_name.into(), json!(true));
+        }
+    }
+    Ok(Some(Value::Object(l)))
 }
 
 fn negate(x: Iou) -> Iou {
@@ -216,16 +304,18 @@ fn hot_wallets(p: &Map<String, Value>, api: u32) -> Res<BTreeSet<[u8; 20]>> {
 }
 
 impl Engine {
-    /// The account, its ledger and that ledger's hash, for the methods here:
-    /// actNotFound when the account does not exist in that ledger.
-    fn line_owner(&self, p: &Map<String, Value>, key: &str) -> Res<([u8; 20], u32, [u8; 32])> {
-        let account = account_field(p, key, true)?.unwrap_or_default();
+    /// Resolve the requested ledger and return the account root once.
+    fn line_owner(
+        &self,
+        p: &Map<String, Value>,
+        account: &[u8; 20],
+    ) -> Res<(u32, [u8; 32], Vec<u8>)> {
         let seq = self.resolve_old_state(p)?;
         let (_, h) = self.header(seq)?;
-        if self.fetch(&keylet(b'a', &[&account]), seq)?.is_none() {
-            return Err(rpc_err("actNotFound", 19, "Account not found."));
-        }
-        Ok((account, seq, h.hash()))
+        let root = self
+            .fetch(&keylet(b'a', &[account]), seq)?
+            .ok_or_else(|| rpc_err("actNotFound", 19, "Account not found."))?;
+        Ok((seq, h.hash(), root))
     }
 
     /// Every object of the account's owner directory, in directory order.
@@ -238,7 +328,8 @@ impl Engine {
     /// balance is below its limit) and send (the peer's balance is below the
     /// peer's limit).
     pub(crate) fn account_currencies(&self, p: &Map<String, Value>) -> Res<Map<String, Value>> {
-        let (account, seq, hash) = self.line_owner(p, "account")?;
+        let account = account_field(p, "account", true)?.unwrap_or_default();
+        let (seq, hash, _) = self.line_owner(p, &account)?;
         let (mut receive, mut send) = (BTreeSet::new(), BTreeSet::new());
         self.each_line(&account, seq, &mut |k, data| {
             if entry_type(data) != Some(LT_RIPPLE_STATE) {
@@ -253,7 +344,7 @@ impl Engine {
                 (&l.high, &l.low)
             };
             if less(balance, mine.limit) {
-                receive.insert(l.currency.clone());
+                receive.insert(l.currency);
             }
             if less(negate(balance), peer.limit) {
                 send.insert(l.currency);
@@ -264,8 +355,13 @@ impl Engine {
         m.insert("ledger_hash".into(), json!(hex::encode_upper(hash)));
         m.insert("ledger_index".into(), json!(seq));
         m.insert("validated".into(), json!(true));
-        m.insert("receive_currencies".into(), json!(receive));
-        m.insert("send_currencies".into(), json!(send));
+        // Compare binary codes while walking and order the final names as text.
+        let currencies = |codes: BTreeSet<[u8; 20]>| {
+            let names: BTreeSet<_> = codes.iter().map(|c| xrpl_json::currency(c)).collect();
+            json!(names)
+        };
+        m.insert("receive_currencies".into(), currencies(receive));
+        m.insert("send_currencies".into(), currencies(send));
         Ok(m)
     }
 
@@ -277,12 +373,12 @@ impl Engine {
         p: &Map<String, Value>,
         api: u32,
     ) -> Res<Map<String, Value>> {
-        account_field(p, "account", true)?;
+        let account = account_field(p, "account", true)?.unwrap_or_default();
         let hot = hot_wallets(p, api)?;
-        let (account, seq, hash) = self.line_owner(p, "account")?;
-        let mut sums: BTreeMap<String, Iou> = BTreeMap::new();
+        let (seq, hash, _) = self.line_owner(p, &account)?;
+        let mut sums: BTreeMap<[u8; 20], Iou> = BTreeMap::new();
         let mut locked: BTreeMap<String, Amount> = BTreeMap::new();
-        type Lists = BTreeMap<[u8; 20], Vec<(String, Iou)>>;
+        type Lists = BTreeMap<[u8; 20], Vec<([u8; 20], Iou)>>;
         let (mut hot_balances, mut assets, mut frozen) = (Lists::new(), Lists::new(), Lists::new());
         self.each_line(&account, seq, &mut |k, data| {
             match entry_type(data) {
@@ -341,8 +437,8 @@ impl Engine {
                             .or_default()
                             .push((l.currency, negate(balance)));
                     } else {
-                        let have = sums.get(&l.currency).copied().unwrap_or(IOU_ZERO);
-                        sums.insert(l.currency, sum(have, negate(balance)));
+                        let have = sums.entry(l.currency).or_insert(IOU_ZERO);
+                        *have = sum(*have, negate(balance));
                     }
                 }
                 _ => {}
@@ -355,7 +451,7 @@ impl Engine {
                     .map(|(a, v)| {
                         let rows = v
                             .into_iter()
-                            .map(|(c, x)| json!({"currency": c, "value": text(x)}))
+                            .map(|(c, x)| json!({"currency": xrpl_json::currency(&c), "value": text(x)}))
                             .collect();
                         (xrpl_json::account(&a), Value::Array(rows))
                     })
@@ -364,8 +460,10 @@ impl Engine {
         };
         let mut m = Map::new();
         if !sums.is_empty() {
-            let o: Map<String, Value> =
-                sums.into_iter().map(|(c, x)| (c, json!(text(x)))).collect();
+            let o: Map<String, Value> = sums
+                .into_iter()
+                .map(|(c, x)| (xrpl_json::currency(&c), Value::String(text(x))))
+                .collect();
             m.insert("obligations".into(), Value::Object(o));
         }
         if !hot_balances.is_empty() {
@@ -404,7 +502,7 @@ impl Engine {
         p: &Map<String, Value>,
         api: u32,
     ) -> Res<Map<String, Value>> {
-        account_field(p, "account", true)?;
+        let account = account_field(p, "account", true)?.unwrap_or_default();
         let gateway = match p.get("role") {
             None => return Err(invalid_params("Required field 'role' missing")),
             Some(Value::String(s)) if s == "gateway" => true,
@@ -427,10 +525,7 @@ impl Engine {
             Some(v) if api == 1 => as_bool(Some(v)),
             Some(_) => return Err(invalid_params("Invalid parameters.")),
         };
-        let (account, seq, hash) = self.line_owner(p, "account")?;
-        let root = self
-            .fetch(&keylet(b'a', &[&account]), seq)?
-            .ok_or_else(|| rpc_err("actNotFound", 19, "Account not found."))?;
+        let (seq, hash, root) = self.line_owner(p, &account)?;
         let root = xrpl_json::ledger_entry(&keylet(b'a', &[&account]), &root).map_err(internal)?;
         let mut sequence = u32_field(&root, "Sequence");
         let default_ripple = u32_field(&root, "Flags") & LSF_DEFAULT_RIPPLE != 0;
@@ -490,13 +585,16 @@ impl Engine {
                 (&l.high, &l.low)
             };
             let peer_id = xrpl_json::account(&peer.issuer);
-            problems.push(json!(format!("{problem}{} line to {peer_id}", l.currency)));
+            let currency = xrpl_json::currency(&l.currency);
+            problems.push(Value::String(format!(
+                "{problem}{currency} line to {peer_id}"
+            )));
             if transactions {
                 let mut t = base(&mut sequence);
                 t.insert("TransactionType".into(), json!("TrustSet"));
                 t.insert(
                     "LimitAmount".into(),
-                    json!({"currency": l.currency, "issuer": peer_id, "value": mine.value}),
+                    json!({"currency": currency, "issuer": peer_id, "value": text(mine.limit)}),
                 );
                 t.insert(
                     "Flags".into(),
@@ -578,6 +676,67 @@ mod tests {
     }
 
     #[test]
+    fn account_lines_preserve_both_sides_and_reject_missing_amounts() {
+        let (key, lo, hi) = ([7; 32], [1; 20], [2; 20]);
+        let mut usd = [0; 20];
+        usd[12..15].copy_from_slice(b"USD");
+        let mut data = vec![0x11, 0, 0x72, 0x22];
+        data.extend(0x0459_0000u32.to_be_bytes());
+        for n in 16..=19u8 {
+            data.extend([0x20, n]);
+            data.extend(u32::from(n).to_be_bytes());
+        }
+        let mut add = |field, amount, issuer| {
+            data.push(field);
+            data.extend(stored(false, amount, -15, usd, issuer));
+        };
+        add(0x66, 2_000_000_000_000_000, lo);
+        add(0x67, 1_000_000_000_000_000, hi);
+        let err = account_line(&key, &data, &lo, None, false).unwrap_err();
+        assert!(err.message.starts_with("corrupt_state"));
+        let at = data.len() - 98;
+        let mut balance = vec![0x62];
+        balance.extend(stored(false, 5_000_000_000_000_000, -15, usd, [0; 20]));
+        data.splice(at..at, balance);
+        let low = account_line(&key, &data, &lo, Some(&hi), true)
+            .unwrap()
+            .unwrap();
+        let high = account_line(&key, &data, &hi, None, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(low["balance"], "5");
+        assert_eq!(high["balance"], "-5");
+        assert_eq!(low["limit"], "2");
+        assert_eq!(high["limit"], "1");
+        assert_eq!(low["limit_peer"], high["limit"]);
+        assert_eq!(low["quality_in"], 18);
+        assert_eq!(low["quality_out"], 19);
+        assert_eq!(high["quality_in"], 16);
+        assert_eq!(high["quality_out"], 17);
+        for (a, b) in [
+            ("no_ripple", "no_ripple_peer"),
+            ("freeze", "freeze_peer"),
+            ("deep_freeze_peer", "deep_freeze"),
+            ("peer_authorized", "authorized"),
+        ] {
+            assert_eq!(low[a], true);
+            assert_eq!(low[a], high[b]);
+        }
+        assert!(
+            account_line(&key, &data, &hi, None, true)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            account_line(&key, &data, &lo, Some(&lo), false)
+                .unwrap()
+                .is_none()
+        );
+        data.truncate(data.len() - 49);
+        assert!(account_line(&key, &data, &lo, None, false).is_err());
+    }
+
+    #[test]
     fn stored_lines_read_as_their_json() {
         let mut usd = [0u8; 20];
         usd[12..15].copy_from_slice(b"USD");
@@ -618,7 +777,10 @@ mod tests {
                 assert_eq!(a.balance, j.balance);
                 assert_eq!(a.flags, j.flags);
                 for (x, y) in [(&a.low, &j.low), (&a.high, &j.high)] {
-                    assert_eq!((x.issuer, x.limit, &x.value), (y.issuer, y.limit, &y.value));
+                    assert_eq!(
+                        (x.issuer, x.limit, x.quality_in, x.quality_out),
+                        (y.issuer, y.limit, y.quality_in, y.quality_out)
+                    );
                 }
             }
         }

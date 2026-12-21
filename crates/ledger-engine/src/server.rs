@@ -6,7 +6,7 @@
 //! plus `id`, `api_version`, `status`, `type` at the top level. Errors follow
 //! Clio: inside `result` over HTTP, at the top level over WebSocket.
 //!
-//! Requests are served on a blocking task pool (fjall and zstd are synchronous),
+//! Reads run on reusable blocking threads (fjall and zstd are synchronous),
 //! at most `MAX_INFLIGHT` at a time; proof bundles have their own
 //! budget, `MAX_PROOFS`, and no queue: when it is full they are refused with `tooBusy`.
 //! Requests to a node have their own budget too, `MAX_FORWARDS`, so that nodes
@@ -35,6 +35,8 @@
 //! gets `Cache-Control: public, max-age=86400, immutable`; everything else
 //! gets `no-store`. A cache in front can rely on that. JSON-RPC requests are
 //! POSTs, which CDNs don't cache on their own, so the cache keys on the body.
+
+mod readers;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -186,6 +188,7 @@ struct Public {
 
 #[derive(Debug, Clone)]
 struct Shared {
+    readers: Arc<readers::Readers>,
     engine: Arc<Engine>,
     inflight: Arc<Semaphore>,
     proofs: Arc<Semaphore>,
@@ -365,7 +368,7 @@ fn record(
     lock(&s.metrics).api.record(
         transport,
         method,
-        &status,
+        status,
         started.elapsed().as_secs_f64(),
         bytes,
         forwarded,
@@ -385,15 +388,13 @@ fn reject(s: &Shared, reason: &'static str) {
 }
 
 /// `success`, or the error name the client sees.
-fn status_of(result: &Result<Reply, RpcError>) -> String {
+fn status_of(result: &Result<Reply, RpcError>) -> &str {
     match result {
-        Ok(Reply::Forwarded(m)) if m.get("status") == Some(&json!("error")) => m
-            .get("error")
-            .and_then(Value::as_str)
-            .unwrap_or("error")
-            .to_owned(),
-        Ok(_) => "success".into(),
-        Err(e) => e.error.into(),
+        Ok(Reply::Forwarded(m)) if m.get("status").and_then(Value::as_str) == Some("error") => {
+            m.get("error").and_then(Value::as_str).unwrap_or("error")
+        }
+        Ok(_) => "success",
+        Err(e) => e.error,
     }
 }
 
@@ -422,17 +423,16 @@ fn error_fields(e: &RpcError, request: &Value) -> Map<String, Value> {
 }
 
 /// Request params: the first element of `params`, or an empty object.
-fn params_of(params: Option<&Value>) -> Result<Map<String, Value>, RpcError> {
-    match params {
-        None | Some(Value::Null) => Ok(Map::new()),
-        Some(Value::String(s)) if s.is_empty() => Ok(Map::new()),
-        Some(Value::Object(o)) => Ok(o.clone()),
-        Some(Value::Array(a)) => match a.first() {
-            None | Some(Value::Null) => Ok(Map::new()),
-            Some(Value::String(s)) if s.is_empty() => Ok(Map::new()),
-            Some(Value::Object(o)) => Ok(o.clone()),
-            Some(_) => Err(bad_syntax()),
-        },
+fn params_of(params: Option<&Value>) -> Result<&Map<String, Value>, RpcError> {
+    static EMPTY: std::sync::LazyLock<Map<String, Value>> = std::sync::LazyLock::new(Map::new);
+    let first = match params {
+        Some(Value::Array(a)) => a.first(),
+        other => other,
+    };
+    match first {
+        None | Some(Value::Null) => Ok(&EMPTY),
+        Some(Value::String(s)) if s.is_empty() => Ok(&EMPTY),
+        Some(Value::Object(o)) => Ok(o),
         Some(_) => Err(bad_syntax()),
     }
 }
@@ -556,28 +556,26 @@ async fn call_own(
         return Ok(hit.clone());
     }
     let engine = s.engine.clone();
-    let name = method.clone();
+    let name = is_proof.then(|| method.clone());
     let public = s.public.is_some();
     let guard = s.guard.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        // The slot is held, and the time charged, until the work ends, even
-        // if the client has gone and nobody waits for the answer.
-        let _permit = permit;
+    let task = move || {
         let _limit = if public {
             crate::limits::start_public(PUBLIC_REQUEST_LIMIT)
         } else {
             crate::limits::start(REQUEST_LIMIT)
         };
         let t = Instant::now();
-        // The answer goes to a client as text, so handlers may write parts
-        // of it as text directly (see `rawjson`).
         let r = crate::rawjson::with(|| engine.handle(&method, &params));
         guard.worked(client, t.elapsed());
         r
-    })
-    .await
-    .unwrap_or_else(|e| Err(internal(e)));
-    if is_proof
+    };
+    let result = if is_proof {
+        readers::blocking(permit, task).await
+    } else {
+        s.readers.run(permit, task).await
+    };
+    if let Some(name) = name
         && let Ok(r) = &result
         && let Some(by) = r
             .get("guarantee")
@@ -650,7 +648,7 @@ async fn http_answer(s: Shared, peer: SocketAddr, headers: HeaderMap, body: Stri
         return slow_down_http();
     }
     let result = match &params {
-        Ok(p) if !method.is_empty() => call(&s, client, method.clone(), p.clone()).await,
+        Ok(p) if !method.is_empty() => call(&s, client, method.clone(), (*p).clone()).await,
         Ok(_) => Err(unknown_method()),
         Err(e) => Err(e.clone()),
     };
@@ -665,7 +663,10 @@ async fn http_answer(s: Shared, peer: SocketAddr, headers: HeaderMap, body: Stri
         Ok(Reply::Own(m)) => {
             let mut m = std::mem::take(m);
             m.insert("status".into(), json!("success"));
-            json!({ "result": m, "warnings": warnings() })
+            let mut envelope = Map::new();
+            envelope.insert("result".into(), Value::Object(m));
+            envelope.insert("warnings".into(), warnings());
+            Value::Object(envelope)
         }
         Ok(Reply::Forwarded(m)) => json!({
             "result": m,
@@ -773,7 +774,7 @@ async fn ws_session(
             out = rx.recv() => {
                 // Queue closed: the session was disconnected for falling behind.
                 let Some(out) = out else { break };
-                if !ws_send(&mut socket, Message::Text(out.into())).await {
+                if !ws_send(&mut socket, Message::Text(out)).await {
                     break;
                 }
             }
@@ -836,7 +837,7 @@ async fn subscription(
         s.hub.unsubscribe(id, &r);
         return Ok(Reply::Own(Map::new()));
     }
-    // Every door caps what one session holds: the set is copied per ledger.
+    // Each listener caps the account set retained by a session.
     let cap = s
         .public
         .as_ref()
@@ -1029,6 +1030,7 @@ fn apps(
     streams: Option<crate::confirm::NodeStreams>,
 ) -> (Router, Option<Router>) {
     let shared = Shared {
+        readers: Arc::default(),
         engine,
         inflight: Arc::new(Semaphore::new(MAX_INFLIGHT)),
         proofs: Arc::new(Semaphore::new(MAX_PROOFS)),
@@ -1047,6 +1049,7 @@ fn apps(
     }
     let public = config.public.map(|p| {
         let public = Shared {
+            readers: Arc::default(),
             inflight: Arc::new(Semaphore::new(p.max_inflight)),
             proofs: Arc::new(Semaphore::new(p.max_proofs)),
             forwards: Arc::new(Semaphore::new(p.max_forwards)),
@@ -1217,6 +1220,7 @@ mod tests {
     async fn the_public_door_has_its_own_slots_and_steps_aside() {
         let dir = tempfile::tempdir().unwrap();
         let shared = Shared {
+            readers: Arc::default(),
             engine: Arc::new(test_engine(dir.path())),
             inflight: Arc::new(Semaphore::new(MAX_INFLIGHT)),
             proofs: Arc::new(Semaphore::new(MAX_PROOFS)),
@@ -1230,6 +1234,7 @@ mod tests {
             public: None,
         };
         let public = Shared {
+            readers: Arc::default(),
             inflight: Arc::new(Semaphore::new(2)),
             public: Some(Public {
                 own_inflight: shared.inflight.clone(),
@@ -1463,6 +1468,28 @@ mod tests {
                 .get(&("http", "ping".into(), "slowDown".into())),
             Some(&1)
         );
+    }
+
+    #[test]
+    fn http_params_borrow_only_the_first_object() {
+        for p in [
+            Value::Null,
+            json!(""),
+            json!([]),
+            json!([null]),
+            json!([""]),
+        ] {
+            assert!(params_of(Some(&p)).unwrap().is_empty());
+        }
+        let p = json!([{"n":1}, {"n":2}]);
+        assert!(std::ptr::eq(
+            params_of(Some(&p)).unwrap(),
+            p[0].as_object().unwrap()
+        ));
+        assert_eq!(params_of(Some(&p[0])), params_of(Some(&p)));
+        for p in [json!(1), json!([[]]), json!(["bad"]), json!(false)] {
+            assert_eq!(params_of(Some(&p)).unwrap_err(), bad_syntax());
+        }
     }
 
     #[test]

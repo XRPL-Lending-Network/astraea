@@ -5,6 +5,37 @@
 //! not supported. An amendment's ID is SHA-512Half of its name. Update the
 //! table with each xrpld release, together with `definitions.json`.
 
+use std::sync::LazyLock;
+
+#[derive(Debug)]
+pub(crate) struct Feature {
+    pub name: &'static str,
+    pub supported: bool,
+    pub id: [u8; 32],
+    pub hex: String,
+}
+
+/// Only the protocol definitions are constant. Enabled IDs always
+/// come from the ledger the client asked for.
+pub(crate) static FEATURES: LazyLock<[Feature; AMENDMENTS.len()]> = LazyLock::new(|| {
+    AMENDMENTS.map(|(name, supported)| {
+        let id = witness_core::sha512_half(name.as_bytes());
+        Feature {
+            name,
+            supported,
+            id,
+            hex: crate::xrpl_json::hex_upper(&id),
+        }
+    })
+});
+
+pub(crate) fn enabled(ids: &[[u8; 32]], name: &str) -> bool {
+    FEATURES
+        .iter()
+        .find(|f| f.name == name)
+        .is_some_and(|f| ids.contains(&f.id))
+}
+
 /// Name and whether xrpld 3.5.0 supports it.
 pub const AMENDMENTS: [(&str, bool); 122] = [
     ("Cosign", false),

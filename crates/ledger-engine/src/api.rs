@@ -14,12 +14,13 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+use astraea_journal_codec::pool::TxAt;
 use serde_json::{Map, Value, json};
 use witness_core::keys::decode_base58;
 use witness_core::ledger::LedgerHeader;
 use witness_core::sha512_half;
 
-use crate::history::HistoryReader;
+use crate::history::{HistoryReader, Transactions, tx_index_of};
 use crate::ledger::Ledger;
 use crate::state::{AccountTx, StateStore, TxPosition};
 use crate::xrpl_json::{self, definitions};
@@ -81,23 +82,23 @@ fn delivered_amount(
     seq: u32,
 ) -> Value {
     delivered_amount_of(
-        meta.get("DeliveredAmount").cloned(),
-        tx.get("Amount").cloned(),
+        meta.get("DeliveredAmount"),
+        tx.get("Amount"),
         network_id,
         seq,
     )
+    .cloned()
+    .unwrap_or_else(|| json!("unavailable"))
 }
 
-fn delivered_amount_of(
-    delivered: Option<Value>,
-    amount: Option<Value>,
+fn delivered_amount_of<T>(
+    delivered: Option<T>,
+    amount: Option<T>,
     network_id: u32,
     seq: u32,
-) -> Value {
+) -> Option<T> {
     let amount_is_delivered = network_id != 0 || seq >= FIRST_LEDGER_WITH_DELIVERED_AMOUNT;
-    delivered
-        .or_else(|| amount.filter(|_| amount_is_delivered))
-        .unwrap_or_else(|| json!("unavailable"))
+    delivered.or_else(|| amount.filter(|_| amount_is_delivered))
 }
 
 /// `min_ledger` and `max_ledger` of `tx`, as Clio checks them: unsigned
@@ -399,6 +400,165 @@ pub struct Engine {
     pub quorum: std::sync::Mutex<(u32, usize)>,
 }
 
+enum TxReply<'a> {
+    // A cold XTXH candidate has already passed the full transaction-ID check.
+    Single(&'a mut Map<String, Value>, Option<[u8; 32]>),
+    Account(&'a mut crate::rawjson::Array, &'a mut Option<RowHeader>),
+}
+
+/// Fields common to every expanded API v2 row of a ledger.
+struct RowHeader {
+    seq: u32,
+    hash: String,
+    time: String,
+}
+
+impl RowHeader {
+    fn new(h: &LedgerHeader) -> Self {
+        Self {
+            seq: h.sequence,
+            hash: xrpl_json::hex_upper(&h.hash()),
+            time: time_iso(h.close_time),
+        }
+    }
+
+    /// Write in serde_json map order. The two nested objects go straight
+    /// to the array, without per-row maps, temporary strings or raw tokens.
+    fn write_row(
+        &self,
+        out: &mut Vec<u8>,
+        id: &[u8; 32],
+        tx: xrpl_json::TextObject<'_>,
+        meta: xrpl_json::TextObject<'_>,
+        funds: Option<&str>,
+    ) -> Res<()> {
+        out.extend_from_slice(br#"{"close_time_iso":"#);
+        let _ = serde_json::to_writer(&mut *out, &self.time);
+        out.extend_from_slice(br#","hash":"#);
+        xrpl_json::write_hex(id, out);
+        out.extend_from_slice(br#","ledger_hash":"#);
+        let _ = serde_json::to_writer(&mut *out, &self.hash);
+        out.extend_from_slice(br#","ledger_index":"#);
+        let _ = serde_json::to_writer(&mut *out, &self.seq);
+        out.extend_from_slice(br#","meta":"#);
+        meta.write(out).map_err(internal)?;
+        if let Some(funds) = funds {
+            out.extend_from_slice(br#","owner_funds":"#);
+            let _ = serde_json::to_writer(&mut *out, funds);
+        }
+        out.extend_from_slice(br#","tx_json":"#);
+        tx.write(out).map_err(internal)?;
+        out.extend_from_slice(br#","validated":true}"#);
+        Ok(())
+    }
+}
+
+fn id_array(ids: impl ExactSizeIterator<Item = [u8; 32]>) -> Res<Value> {
+    let mut out = crate::rawjson::Array::new(ids.len());
+    if let crate::rawjson::Array::Text(buf) = &mut out {
+        // Two quotes, 64 hex digits and a comma or closing bracket.
+        buf.reserve_exact(67 * ids.len().min(4096));
+    }
+    for id in ids {
+        crate::limits::check_rpc()?;
+        if let Some(buf) = out.next_text() {
+            xrpl_json::write_hex(&id, buf);
+        } else {
+            out.push(Value::String(xrpl_json::hex_upper(&id)));
+        }
+    }
+    Ok(out.finish())
+}
+
+fn binary_fields(tx: &[u8], meta: &[u8], api: u32, key: &str) -> Map<String, Value> {
+    let mut fields = Map::new();
+    fields.insert(
+        if api == 1 { "meta" } else { "meta_blob" }.into(),
+        Value::String(xrpl_json::hex_upper(meta)),
+    );
+    fields.insert(key.into(), Value::String(xrpl_json::hex_upper(tx)));
+    fields
+}
+
+/// A binary row in a ledger or an account page. Only the latter
+/// repeats the ledger sequence and validation flag on every row.
+#[derive(Clone, Copy)]
+enum BinaryRow<'a> {
+    Ledger(&'a [u8; 32]),
+    Account(u32),
+}
+
+impl BinaryRow<'_> {
+    fn push(self, rows: &mut crate::rawjson::Array, tx: &[u8], meta: &[u8], api: u32) {
+        if let Some(buf) = rows.next_text() {
+            buf.push(b'{');
+            match self {
+                Self::Ledger(id) if api > 1 => {
+                    buf.extend_from_slice(br#""hash":"#);
+                    xrpl_json::write_hex(id, buf);
+                    buf.push(b',');
+                }
+                Self::Account(seq) => {
+                    buf.extend_from_slice(br#""ledger_index":"#);
+                    let _ = serde_json::to_writer(&mut *buf, &seq);
+                    buf.push(b',');
+                }
+                Self::Ledger(_) => {}
+            }
+            buf.extend_from_slice(if api == 1 {
+                br#""meta":"#
+            } else {
+                br#""meta_blob":"#
+            });
+            xrpl_json::write_hex(meta, buf);
+            buf.extend_from_slice(br#","tx_blob":"#);
+            xrpl_json::write_hex(tx, buf);
+            if matches!(self, Self::Account(_)) {
+                buf.extend_from_slice(br#","validated":true"#);
+            }
+            buf.push(b'}');
+            return;
+        }
+
+        let mut entry = binary_fields(tx, meta, api, "tx_blob");
+        match self {
+            Self::Ledger(id) if api > 1 => {
+                entry.insert("hash".into(), Value::String(xrpl_json::hex_upper(id)));
+            }
+            Self::Account(seq) => {
+                entry.insert("ledger_index".into(), json!(seq));
+                entry.insert("validated".into(), Value::Bool(true));
+            }
+            Self::Ledger(_) => {}
+        }
+        rows.push(Value::Object(entry));
+    }
+}
+
+/// The storage position is needed to build a proof. For a cold hit the
+/// bytes are already in hand: they were read to check the index fingerprint.
+pub(crate) struct LocatedTx {
+    pub(crate) seq: u32,
+    pub(crate) pos: u32,
+    candidate: Option<TxAt>,
+}
+
+impl LocatedTx {
+    pub(crate) fn read(self, engine: &Engine) -> Res<(Transactions, usize)> {
+        match self.candidate {
+            Some(t) => Ok((
+                Transactions::Owned(Ledger {
+                    header: t.header,
+                    transactions: vec![(t.tx, t.meta)],
+                    changes: Vec::new(),
+                }),
+                0,
+            )),
+            None => Ok((engine.transactions(self.seq)?, self.pos as usize)),
+        }
+    }
+}
+
 /// What to do with each transaction `txs_at` reads: its position, the
 /// transaction, its metadata and the ledger's header.
 pub(crate) type TxVisit<'a> = dyn FnMut(&AccountTx, &[u8], &[u8], &LedgerHeader) -> Res<()> + 'a;
@@ -460,16 +620,16 @@ impl Engine {
         Ok((raw, h))
     }
 
-    pub(crate) fn ledger(&self, seq: u32) -> Res<Ledger> {
+    pub(crate) fn transactions(&self, seq: u32) -> Res<Transactions> {
         // Responses need only the header and transactions: the transaction frame
         // is read without the state changes. If it isn't in history, it is still
         // pending; between the two checks the ledger can move from pending to
         // history, hence the second look at history.
-        if let Some(l) = self.blocks.get_txs_known(seq).map_err(internal)? {
+        if let Some(l) = self.blocks.transactions_known(seq).map_err(internal)? {
             return Ok(l);
         }
         match self.state.pending_ledger(seq).map_err(internal)? {
-            Some(b) => Ledger::decode(&b).map_err(internal),
+            Some(b) => Transactions::pending(b, seq).map_err(internal),
             None => {
                 // Outside the range, rereading the directory is pointless: such a request
                 // (a ctid for some other ledger) would otherwise cost two full scans.
@@ -479,7 +639,7 @@ impl Engine {
                 }
                 self.blocks.refresh().map_err(internal)?;
                 self.blocks
-                    .get_txs(seq)
+                    .transactions_known(seq)
                     .map_err(internal)?
                     .ok_or_else(lgr_not_found)
             }
@@ -488,10 +648,6 @@ impl Engine {
 
     pub(crate) fn resolve_ledger(&self, p: &Map<String, Value>) -> Res<u32> {
         self.resolve(p)
-    }
-
-    pub(crate) fn ledger_txs(&self, seq: u32) -> Res<Ledger> {
-        self.ledger(seq)
     }
 
     pub(crate) fn entry_key_of(&self, p: &Map<String, Value>) -> Res<[u8; 32]> {
@@ -574,53 +730,67 @@ impl Engine {
         binary: bool,
         api: u32,
     ) -> Map<String, Value> {
+        Self::header_fields(raw, h, (!binary).then(|| RowHeader::new(h)).as_ref(), api)
+    }
+
+    fn header_fields(
+        raw: &[u8],
+        h: &LedgerHeader,
+        details: Option<&RowHeader>,
+        api: u32,
+    ) -> Map<String, Value> {
         let mut m = Map::new();
-        if binary {
-            m.insert("ledger_data".into(), json!(hex::encode_upper(raw)));
-        } else {
+        if let Some(info) = details {
             m.insert(
                 "account_hash".into(),
-                json!(hex::encode_upper(h.account_hash)),
+                Value::String(xrpl_json::hex_upper(&h.account_hash)),
             );
             m.insert("close_flags".into(), json!(h.close_flags));
             m.insert("close_time".into(), json!(h.close_time));
-            m.insert("close_time_human".into(), json!(time_human(h.close_time)));
+            m.insert(
+                "close_time_human".into(),
+                Value::String(time_human(h.close_time)),
+            );
             m.insert(
                 "close_time_resolution".into(),
                 json!(h.close_time_resolution),
             );
-            m.insert("close_time_iso".into(), json!(time_iso(h.close_time)));
-            m.insert("ledger_hash".into(), json!(hex::encode_upper(h.hash())));
+            m.insert("close_time_iso".into(), Value::String(info.time.clone()));
+            m.insert("ledger_hash".into(), Value::String(info.hash.clone()));
             m.insert("parent_close_time".into(), json!(h.parent_close_time));
             m.insert(
                 "parent_hash".into(),
-                json!(hex::encode_upper(h.parent_hash)),
+                Value::String(xrpl_json::hex_upper(&h.parent_hash)),
             );
-            m.insert("total_coins".into(), json!(h.total_drops.to_string()));
+            m.insert(
+                "total_coins".into(),
+                Value::String(h.total_drops.to_string()),
+            );
             m.insert(
                 "transaction_hash".into(),
-                json!(hex::encode_upper(h.transaction_hash)),
+                Value::String(xrpl_json::hex_upper(&h.transaction_hash)),
             );
             m.insert(
                 "ledger_index".into(),
                 if api < 2 {
-                    json!(h.sequence.to_string())
+                    Value::String(h.sequence.to_string())
                 } else {
                     json!(h.sequence)
                 },
             );
+        } else {
+            m.insert(
+                "ledger_data".into(),
+                Value::String(xrpl_json::hex_upper(raw)),
+            );
         }
-        m.insert("closed".into(), json!(true));
+        m.insert("closed".into(), Value::Bool(true));
         m
     }
 
-    /// Like `toExpandedJson` in Clio.
-    /// `nft` adds synthetic NFT fields: Clio adds them in tx and account_tx,
-    /// but not in ledger.
-    /// What `expand` does, without ctid, on objects written straight as
-    /// text; the transaction has no `hash` yet. Also the TransactionIndex.
-    /// `None` when the answer needs what only `expand` adds: a created
-    /// issuance's ID, or (with `nft`) the synthetic NFT fields.
+    /// Expand a network response directly as text, leaving hash and ctid
+    /// to the caller. Created MPT issuances and synthetic NFT fields need
+    /// the value-based path.
     #[allow(clippy::type_complexity)]
     fn expand_text<'a>(
         &self,
@@ -628,38 +798,37 @@ impl Engine {
         meta: &'a [u8],
         seq: u32,
         api: u32,
-        nft: bool,
     ) -> Res<Option<(xrpl_json::TextObject<'a>, xrpl_json::TextObject<'a>, u32)>> {
         let mut t = xrpl_json::TextObject::decode(tx).map_err(internal)?;
         let mut m = xrpl_json::TextObject::decode(meta).map_err(internal)?;
-        let tt = t.value("TransactionType").map_err(internal)?;
-        let tt = tt.as_ref().and_then(Value::as_str).unwrap_or("");
-        let success =
-            m.value("TransactionResult").map_err(internal)?.as_ref() == Some(&json!("tesSUCCESS"));
-        if success && (tt == "MPTokenIssuanceCreate" || (nft && tt.starts_with("NFToken"))) {
+        let tt = t
+            .field("TransactionType")
+            .and_then(|f| {
+                definitions().transaction_type(u16::from_be_bytes([f.value[0], f.value[1]]))
+            })
+            .unwrap_or("");
+        let success = m.field("TransactionResult").is_some_and(|f| f.value == [0]);
+        if success && (tt == "MPTokenIssuanceCreate" || tt.starts_with("NFToken")) {
             return Ok(None);
         }
         let index = m
-            .value("TransactionIndex")
-            .map_err(internal)?
-            .as_ref()
-            .and_then(Value::as_u64)
-            .and_then(|i| u32::try_from(i).ok())
+            .field("TransactionIndex")
+            .and_then(|f| witness_core::stobject::u32_of(f.value))
             .unwrap_or(0);
-        let amount = t.value("Amount").map_err(internal)?;
+        let amount = t.field("Amount");
         if success && matches!(tt, "Payment" | "CheckCash" | "AccountDelete") {
-            let delivered = delivered_amount_of(
-                m.value("DeliveredAmount").map_err(internal)?,
-                amount.clone(),
-                self.network_id,
-                seq,
-            );
-            m.set("delivered_amount", delivered);
+            let delivered =
+                delivered_amount_of(m.field("DeliveredAmount"), amount, self.network_id, seq);
+            if let Some(field) = delivered {
+                m.set_field("delivered_amount", field);
+            } else {
+                m.set("delivered_amount", json!("unavailable"));
+            }
         }
         if tt == "Payment"
             && let Some(a) = amount
         {
-            t.set("DeliverMax", a);
+            t.set_field("DeliverMax", a);
             if api > 1 {
                 t.remove("Amount");
             }
@@ -912,117 +1081,177 @@ impl Engine {
         } else {
             self.resolve(p)?
         };
+        // A full cold read also prepares its header. Keep the usual
+        // header source and validation without projecting it separately.
+        let (cold_row, cold_ids) = if transactions {
+            crate::limits::check_rpc()?;
+            if expand {
+                (self.blocks.cold_expanded(seq).map_err(internal)?, None)
+            } else {
+                (None, self.blocks.cold_ids(seq).map_err(internal)?)
+            }
+        } else {
+            (None, None)
+        };
         let (raw, h) = self.header(seq)?;
-        let mut header = self.header_json(&raw, &h, binary, api);
+        let reply = |hash: String, body: Value| {
+            let mut m = Map::new();
+            m.insert("ledger_hash".into(), Value::String(hash));
+            m.insert("ledger_index".into(), json!(seq));
+            m.insert("validated".into(), Value::Bool(true));
+            m.insert("ledger".into(), body);
+            m
+        };
+        // A pure header has no state-dependent fields. Recheck the normal
+        // source and confirmation above even when the rendered text is known.
+        let mut admit = None;
+        if !transactions && !diff && crate::rawjson::enabled() {
+            let (hit, slot) = self.blocks.rendered_rows.lookup(
+                crate::rowcache::Row {
+                    view: if binary {
+                        crate::rowcache::View::BinaryHeader
+                    } else {
+                        crate::rowcache::View::Header
+                    },
+                    header: &h,
+                    index: 0,
+                    tx: &[],
+                    meta: &[],
+                    network: self.network_id,
+                    api,
+                },
+                |json, hash| (json.to_vec(), String::from_utf8_lossy(hash).into_owned()),
+            );
+            if let Some((bytes, hash)) = hit {
+                return Ok(reply(hash, crate::rawjson::raw(bytes)));
+            }
+            admit = slot;
+        }
+        let mut row_header = (!binary).then(|| RowHeader::new(&h));
+        let mut header = Self::header_fields(&raw, &h, row_header.as_ref(), api);
         if diff {
             header.insert("diff".into(), self.ledger_diff(seq, binary)?);
         }
-        if transactions {
-            let l = self.ledger(seq)?;
-            // Clio returns a ledger's transactions in hash order.
-            let mut txs: Vec<(String, &[u8], &[u8])> = l
-                .transactions
-                .iter()
-                .map(|(t, m)| {
-                    (
-                        xrpl_json::hex_upper(&witness_core::shamap::tx_id(t)),
-                        &t[..],
-                        &m[..],
-                    )
-                })
-                .collect();
-            txs.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut out = Vec::with_capacity(txs.len());
-            for (hash, tx, meta) in txs {
-                crate::limits::check_rpc()?;
-                if !expand {
-                    out.push(json!(hash));
-                    continue;
+        if transactions && !expand {
+            crate::limits::check_rpc()?;
+            let ids = if let Some(mut ids) = cold_ids {
+                ids.sort_unstable();
+                id_array(ids.into_iter())?
+            } else {
+                let l = self.transactions(seq)?;
+                let ordered = l.ordered().map_err(internal)?;
+                id_array(ordered.iter().map(|(id, _)| *id))?
+            };
+            header.insert("transactions".into(), ids);
+        } else if transactions {
+            let other;
+            let l = match &cold_row {
+                Some(l) => l.as_ref(),
+                None => {
+                    other = self.transactions(seq)?;
+                    &other
                 }
-                if !binary
-                    && crate::rawjson::enabled()
-                    && let Some((mut t, m, _)) = self.expand_text(tx, meta, seq, api, true)?
-                {
-                    // Written straight as text: the same JSON as below.
+            };
+            let txs = l.ordered().map_err(internal)?;
+            let mut out = crate::rawjson::Array::new(txs.len());
+            for &(id, pos) in txs.iter() {
+                crate::limits::check_rpc()?;
+                let (tx, meta) = l
+                    .get(pos as usize)
+                    .ok_or_else(|| internal("missing ledger transaction".into()))?;
+                let mut render = |out: &mut crate::rawjson::Array| -> Res<()> {
+                    if binary {
+                        xrpl_json::binary_index(tx, meta).map_err(internal)?;
+                        BinaryRow::Ledger(&id).push(out, tx, meta, api);
+                        return Ok(());
+                    }
                     let funds = if owner_funds {
                         self.offer_funds(tx, seq)?
                     } else {
                         None
                     };
-                    let meta_text = m.into_text().map_err(internal)?;
+                    // Clio 2.9 adds synthetic NFT fields here as well. These and
+                    // created MPT issuances still need the value-based expansion.
+                    if crate::rawjson::enabled()
+                        && let Some((mut t, m, _)) = self.expand_text(tx, meta, seq, api)?
+                        && let Some(buf) = out.next_text()
+                    {
+                        if api < 2 {
+                            if let Some(f) = funds {
+                                t.set("owner_funds", Value::String(f));
+                            }
+                            t.set("hash", Value::String(xrpl_json::hex_upper(&id)));
+                            t.set(
+                                "metaData",
+                                crate::rawjson::raw(m.into_text().map_err(internal)?),
+                            );
+                            t.write(buf).map_err(internal)?;
+                        } else {
+                            let header = row_header.get_or_insert_with(|| RowHeader::new(&h));
+                            header.write_row(buf, &id, t, m, funds.as_deref())?;
+                        }
+                        return Ok(());
+                    }
+                    let mut e = self.expand(tx, meta, seq, api, false, true)?;
                     if api < 2 {
+                        e.tx.insert("metaData".into(), Value::Object(e.meta));
                         if let Some(f) = funds {
-                            t.set("owner_funds", json!(f));
+                            e.tx.insert("owner_funds".into(), Value::String(f));
                         }
-                        t.set("hash", json!(hash));
-                        t.set("metaData", crate::rawjson::raw(meta_text));
-                        out.push(crate::rawjson::raw(t.into_text().map_err(internal)?));
-                    } else {
-                        let mut entry = Map::new();
-                        entry.insert("validated".into(), json!(true));
-                        entry.insert("ledger_index".into(), json!(seq));
-                        entry.insert("close_time_iso".into(), json!(time_iso(h.close_time)));
-                        entry.insert("ledger_hash".into(), json!(hex::encode_upper(h.hash())));
-                        entry.insert("hash".into(), json!(hash));
-                        entry.insert(
-                            "tx_json".into(),
-                            crate::rawjson::raw(t.into_text().map_err(internal)?),
-                        );
-                        entry.insert("meta".into(), crate::rawjson::raw(meta_text));
-                        if let Some(f) = funds {
-                            entry.insert("owner_funds".into(), json!(f));
-                        }
-                        out.push(Value::Object(entry));
+                        out.push(Value::Object(e.tx));
+                        return Ok(());
                     }
-                    continue;
-                }
-                // Clio 2.9 adds the synthetic NFT fields here (2.8 did not).
-                let e = self.expand(tx, meta, seq, api, false, true)?;
-                let funds = if owner_funds && !binary {
-                    self.offer_funds(tx, seq)?
-                } else {
-                    None
-                };
-                let mut entry = Map::new();
-                if api < 2 {
-                    if binary {
-                        entry.insert("meta".into(), json!(xrpl_json::hex_upper(meta)));
-                        entry.insert("tx_blob".into(), json!(xrpl_json::hex_upper(tx)));
-                    } else {
-                        entry = e.tx;
-                        entry.insert("metaData".into(), Value::Object(e.meta));
-                        if let Some(f) = funds {
-                            entry.insert("owner_funds".into(), json!(f));
-                        }
+                    let info = row_header.get_or_insert_with(|| RowHeader::new(&h));
+                    let mut entry = Map::new();
+                    if let Some(hash) = e.tx.remove("hash") {
+                        entry.insert("hash".into(), hash);
                     }
-                } else if binary {
-                    entry.insert("meta_blob".into(), json!(xrpl_json::hex_upper(meta)));
-                    entry.insert("tx_blob".into(), json!(xrpl_json::hex_upper(tx)));
-                    entry.insert("hash".into(), json!(hash));
-                } else {
-                    let mut t = e.tx;
-                    t.remove("hash");
-                    entry.insert("validated".into(), json!(true));
-                    entry.insert("ledger_index".into(), json!(seq));
-                    entry.insert("close_time_iso".into(), json!(time_iso(h.close_time)));
-                    entry.insert("ledger_hash".into(), json!(hex::encode_upper(h.hash())));
-                    entry.insert("hash".into(), json!(hash));
-                    entry.insert("tx_json".into(), Value::Object(t));
+                    entry.insert("tx_json".into(), Value::Object(e.tx));
                     entry.insert("meta".into(), Value::Object(e.meta));
+                    entry.insert("validated".into(), Value::Bool(true));
+                    entry.insert("ledger_index".into(), json!(seq));
+                    entry.insert("close_time_iso".into(), Value::String(info.time.clone()));
+                    entry.insert("ledger_hash".into(), Value::String(info.hash.clone()));
                     if let Some(f) = funds {
-                        entry.insert("owner_funds".into(), json!(f));
+                        entry.insert("owner_funds".into(), Value::String(f));
                     }
+                    out.push(Value::Object(entry));
+                    Ok(())
+                };
+                if owner_funds {
+                    render(&mut out)?;
+                } else {
+                    self.blocks.rendered_rows.write(
+                        crate::rowcache::Row {
+                            view: if binary {
+                                crate::rowcache::View::BinaryLedger
+                            } else {
+                                crate::rowcache::View::Ledger
+                            },
+                            header: &h,
+                            index: pos,
+                            tx,
+                            meta,
+                            network: self.network_id,
+                            api,
+                        },
+                        &mut out,
+                        render,
+                    )?;
                 }
-                out.push(Value::Object(entry));
             }
-            header.insert("transactions".into(), Value::Array(out));
+            header.insert("transactions".into(), out.finish());
         }
-        let mut m = Map::new();
-        m.insert("ledger_hash".into(), json!(hex::encode_upper(h.hash())));
-        m.insert("ledger_index".into(), json!(seq));
-        m.insert("validated".into(), json!(true));
-        m.insert("ledger".into(), Value::Object(header));
-        Ok(m)
+        let ledger_hash =
+            row_header.map_or_else(|| xrpl_json::hex_upper(&h.hash()), |row| row.hash);
+        let body = Value::Object(header);
+        if let Some(slot) = admit {
+            let mut bytes = Vec::with_capacity(768);
+            crate::rawjson::write(&body, &mut bytes);
+            slot.save(&bytes, ledger_hash.as_bytes());
+            return Ok(reply(ledger_hash, crate::rawjson::raw(bytes)));
+        }
+        Ok(reply(ledger_hash, body))
     }
 
     /// `diff` of `ledger`, as in Clio: every object the ledger changed, by
@@ -1091,7 +1320,7 @@ impl Engine {
     fn book_changes(&self, p: &Map<String, Value>) -> Res<Map<String, Value>> {
         let seq = self.resolve(p)?;
         let (_, h) = self.header(seq)?;
-        let l = self.ledger(seq)?;
+        let l = self.transactions(seq)?;
         let mut m = Map::new();
         m.insert("type".into(), json!("bookChanges"));
         m.insert("ledger_hash".into(), json!(hex::encode_upper(h.hash())));
@@ -1100,7 +1329,7 @@ impl Engine {
         m.insert("validated".into(), json!(true));
         m.insert(
             "changes".into(),
-            Value::Array(crate::bookchanges::compute(&l.transactions)),
+            Value::Array(crate::bookchanges::from_pairs(l.iter())?),
         );
         Ok(m)
     }
@@ -1116,21 +1345,25 @@ impl Engine {
             }
             e
         };
-        let (seq, pos) = match (p.get("transaction"), p.get("ctid")) {
+        let (seq, l, pos, verified) = match (p.get("transaction"), p.get("ctid")) {
             (Some(_), Some(_)) | (None, None) => return Err(invalid_params("Invalid parameters.")),
             (Some(t), None) => {
                 // Clio's errors for a hash that is not one.
                 let id = t
                     .as_str()
                     .ok_or_else(|| invalid_params("transactionNotString"))?;
-                let id = hex::decode(id)
-                    .ok()
-                    .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                    .ok_or_else(|| invalid_params("transactionMalformed"))?;
-                match self.state.tx_location(&id).map_err(internal)? {
-                    Some(at) => at,
-                    None => self.cold_tx(&id)?.ok_or_else(not_found)?,
+                let mut hash = [0u8; 32];
+                hex::decode_to_slice(id, &mut hash)
+                    .map_err(|_| invalid_params("transactionMalformed"))?;
+                let at = self.locate_tx(&hash)?.ok_or_else(not_found)?;
+                let seq = at.seq;
+                let (min, max) = self.range()?;
+                if seq < min || seq > max {
+                    return Err(not_found());
                 }
+                let verified = at.candidate.is_some().then_some(hash);
+                let (l, pos) = at.read(self)?;
+                (seq, l, pos, verified)
             }
             (None, Some(c)) => {
                 let v = c
@@ -1150,130 +1383,219 @@ impl Engine {
                         ),
                     ));
                 }
-                // A request out of time is not a missing transaction.
+                let (min, max) = self.range()?;
+                if seq < min || seq > max {
+                    return Err(not_found());
+                }
+                // Request one index from cold history. Hot frames need only
+                // the TransactionIndex prefix, not the full metadata JSON.
                 let l = self
-                    .ledger(seq)
+                    .transactions_at_index(seq, index)
                     .map_err(|e| if e.error == "tooBusy" { e } else { not_found() })?;
                 let pos = l
-                    .transactions
-                    .iter()
-                    .position(|(_, m)| {
-                        xrpl_json::metadata(m)
-                            .ok()
-                            .and_then(|m| m.get("TransactionIndex").and_then(Value::as_u64))
-                            == Some(u64::from(index))
-                    })
+                    .index_position(index)
+                    .map_err(internal)?
                     .ok_or_else(not_found)?;
-                (seq, pos as u32)
+                (seq, l, pos, None)
             }
         };
-        let (min, max) = self.range()?;
-        if seq < min || seq > max {
-            return Err(not_found());
-        }
-        let l = self.ledger(seq)?;
         let (tx, meta) = l
-            .transactions
-            .get(pos as usize)
+            .get(pos)
             .ok_or_else(|| internal("no transaction at this position".into()))?;
         let (_, h) = self.header(seq)?;
-        // With api_version 1 the transaction's fields are the result itself,
-        // which has to stay a map; only version 2 is written as text.
-        if api > 1
-            && !as_bool(p.get("binary"))
-            && crate::rawjson::enabled()
-            && let Some((mut t, meta_obj, index)) = self.expand_text(tx, meta, seq, api, true)?
-        {
-            // Written straight as text: the same JSON as below.
-            let hash = xrpl_json::hex_upper(&witness_core::shamap::tx_id(tx));
-            let ctid = self.ctid(seq, index);
-            let meta_text = crate::rawjson::raw(meta_obj.into_text().map_err(internal)?);
-            if let Some(c) = &ctid {
-                t.set("ctid", json!(c));
-            }
-            t.set("date", json!(h.close_time));
-            t.set("ledger_index", json!(seq));
-            let mut m = Map::new();
-            m.insert("hash".into(), json!(hash));
-            m.insert(
-                "tx_json".into(),
-                crate::rawjson::raw(t.into_text().map_err(internal)?),
-            );
-            m.insert("meta".into(), meta_text);
-            m.insert("validated".into(), json!(true));
-            m.insert("ledger_index".into(), json!(seq));
-            m.insert("ledger_hash".into(), json!(hex::encode_upper(h.hash())));
-            m.insert("close_time_iso".into(), json!(time_iso(h.close_time)));
-            if let Some(c) = ctid {
-                m.insert("ctid".into(), json!(c));
-            }
-            return Ok(m);
-        }
-        let e = self.expand(tx, meta, seq, api, true, true)?;
-        let ctid = self.ctid(seq, e.index);
-        let hash = e.tx.get("hash").cloned().unwrap_or(Value::Null);
-        let binary = as_bool(p.get("binary"));
-        let mut m = Map::new();
-        if api < 2 {
-            if binary {
-                m.insert("meta".into(), json!(xrpl_json::hex_upper(meta)));
-                m.insert("tx".into(), json!(xrpl_json::hex_upper(tx)));
-                m.insert("hash".into(), hash);
-            } else {
-                m = e.tx;
-                m.insert("meta".into(), Value::Object(e.meta));
-            }
-            m.insert("validated".into(), json!(true));
-            m.insert("date".into(), json!(h.close_time));
-            m.insert("ledger_index".into(), json!(seq));
-            m.insert("inLedger".into(), json!(seq));
-        } else {
-            if binary {
-                m.insert("meta_blob".into(), json!(xrpl_json::hex_upper(meta)));
-                m.insert("tx_blob".into(), json!(xrpl_json::hex_upper(tx)));
-                m.insert("hash".into(), hash);
-            } else {
-                let mut t = e.tx;
-                t.insert("date".into(), json!(h.close_time));
-                if let Some(c) = &ctid {
-                    t.insert("ctid".into(), json!(c));
-                }
-                t.insert("ledger_index".into(), json!(seq));
-                if let Some(hv) = t.remove("hash") {
-                    m.insert("hash".into(), hv);
-                }
-                m.insert("tx_json".into(), Value::Object(t));
-                m.insert("meta".into(), Value::Object(e.meta));
-            }
-            m.insert("validated".into(), json!(true));
-            m.insert("ledger_index".into(), json!(seq));
-            m.insert("ledger_hash".into(), json!(hex::encode_upper(h.hash())));
-            m.insert("close_time_iso".into(), json!(time_iso(h.close_time)));
-        }
-        if let Some(c) = ctid {
-            m.insert("ctid".into(), json!(c));
-        }
-        Ok(m)
+        let mut result = Map::new();
+        self.tx_result(
+            tx,
+            meta,
+            &h,
+            api,
+            as_bool(p.get("binary")),
+            TxReply::Single(&mut result, verified),
+        )?;
+        Ok(result)
     }
 
-    /// Transaction by hash in cold history: XTXH candidates are checked by
-    /// recomputing the hash.
-    pub(crate) fn cold_tx(&self, id: &[u8; 32]) -> Res<Option<(u32, u32)>> {
-        for (seq, pos) in self
-            .blocks
-            .cold_index()
-            .tx_candidates(id)
-            .map_err(internal)?
+    /// The wire fields shared by tx and one row of account_tx. In v1 a
+    /// single transaction is flat, but a page nests its fields under tx.
+    fn tx_result(
+        &self,
+        tx: &[u8],
+        meta: &[u8],
+        h: &LedgerHeader,
+        api: u32,
+        binary: bool,
+        mut reply: TxReply<'_>,
+    ) -> Res<()> {
+        let seq = h.sequence;
+        let single = matches!(reply, TxReply::Single(..));
+        let verified = match &reply {
+            TxReply::Single(_, id) => *id,
+            TxReply::Account(..) => None,
+        };
+        let tx_id = || verified.unwrap_or_else(|| witness_core::shamap::tx_id(tx));
+        let flat = single && api == 1;
+        let tx_key = if api == 1 { "tx" } else { "tx_json" };
+        let mut m = Map::new();
+        // Only the two text fields of a v2 transaction can be reused.
+        // A lookup by hash still verifies its full ID and confirmed range.
+        let (fields, admit) = if single
+            && api > 1
+            && !binary
+            && crate::rawjson::enabled()
+            && let Some(index) = tx_index_of(meta)
         {
-            if let Some(l) = self.blocks.get_txs(seq).map_err(internal)?
-                && l.transactions
-                    .get(pos as usize)
-                    .is_some_and(|(t, _)| witness_core::shamap::tx_id(t) == *id)
-            {
-                return Ok(Some((seq, pos)));
+            self.blocks.rendered_rows.lookup(
+                crate::rowcache::Row {
+                    view: crate::rowcache::View::Transaction,
+                    header: h,
+                    tx,
+                    meta,
+                    api,
+                    index,
+                    network: self.network_id,
+                },
+                |t, m| (index, t.to_vec(), m.to_vec()),
+            )
+        } else {
+            (None, None)
+        };
+        let ctid;
+        if binary {
+            if let TxReply::Account(rows, _) = reply {
+                BinaryRow::Account(seq).push(rows, tx, meta, api);
+                return Ok(());
             }
+            m = binary_fields(tx, meta, api, if flat { "tx" } else { "tx_blob" });
+            let id = tx_id();
+            m.insert("hash".into(), Value::String(xrpl_json::hex_upper(&id)));
+            ctid = self.ctid(seq, xrpl_json::binary_index(tx, meta).map_err(internal)?);
+        } else if let Some((index, transaction, metadata)) = fields {
+            ctid = self.ctid(seq, index);
+            let id = tx_id();
+            m.insert("hash".into(), Value::String(xrpl_json::hex_upper(&id)));
+            m.insert(tx_key.into(), crate::rawjson::raw(transaction));
+            m.insert("meta".into(), crate::rawjson::raw(metadata));
+        } else if crate::rawjson::enabled()
+            && let Some((mut t, metadata, index)) = self.expand_text(tx, meta, seq, api)?
+        {
+            ctid = self.ctid(seq, index);
+            if !flat {
+                if let Some(c) = &ctid {
+                    t.set("ctid", json!(c));
+                }
+                t.set("date", json!(h.close_time));
+                t.set("ledger_index", json!(seq));
+            }
+            let id = tx_id();
+            if let TxReply::Account(rows, last) = &mut reply
+                && let Some(buf) = rows.next_text()
+            {
+                if api > 1 {
+                    if last.as_ref().is_some_and(|v| v.seq != seq) {
+                        **last = None;
+                    }
+                    let info = last.get_or_insert_with(|| RowHeader::new(h));
+                    return info.write_row(buf, &id, t, metadata, None);
+                }
+                t.set("hash", Value::String(xrpl_json::hex_upper(&id)));
+                t.set("inLedger", json!(seq));
+                buf.extend_from_slice(br#"{"meta":"#);
+                metadata.write(buf).map_err(internal)?;
+                buf.extend_from_slice(br#","tx":"#);
+                t.write(buf).map_err(internal)?;
+                buf.extend_from_slice(br#","validated":true}"#);
+                return Ok(());
+            }
+            let metadata = metadata.into_text().map_err(internal)?;
+            if flat {
+                m = t.into_map().map_err(internal)?;
+            } else {
+                let transaction = t.into_text().map_err(internal)?;
+                if let Some(admit) = admit
+                    && tx_index_of(meta) == Some(index)
+                {
+                    admit.save(&transaction, &metadata);
+                }
+                m.insert(tx_key.into(), crate::rawjson::raw(transaction));
+            }
+            m.insert("hash".into(), Value::String(xrpl_json::hex_upper(&id)));
+            m.insert("meta".into(), crate::rawjson::raw(metadata));
+        } else {
+            let mut e = self.expand(tx, meta, seq, api, true, true)?;
+            ctid = self.ctid(seq, e.index);
+            if flat {
+                m = e.tx;
+            } else {
+                e.tx.insert("date".into(), json!(h.close_time));
+                e.tx.insert("ledger_index".into(), json!(seq));
+                if api == 1 {
+                    e.tx.insert("inLedger".into(), json!(seq));
+                } else if let Some(hash) = e.tx.remove("hash") {
+                    m.insert("hash".into(), hash);
+                }
+                m.insert(tx_key.into(), Value::Object(e.tx));
+            }
+            m.insert("meta".into(), Value::Object(e.meta));
         }
-        Ok(None)
+        m.insert("validated".into(), Value::Bool(true));
+        if single || api > 1 {
+            m.insert("ledger_index".into(), json!(seq));
+        }
+        if flat {
+            m.insert("date".into(), json!(h.close_time));
+            m.insert("inLedger".into(), json!(seq));
+        } else if api > 1 {
+            m.insert(
+                "ledger_hash".into(),
+                Value::String(xrpl_json::hex_upper(&h.hash())),
+            );
+            m.insert(
+                "close_time_iso".into(),
+                Value::String(time_iso(h.close_time)),
+            );
+        }
+        if single && let Some(c) = ctid {
+            m.insert("ctid".into(), Value::String(c));
+        }
+        match reply {
+            TxReply::Single(result, _) => *result = m,
+            TxReply::Account(rows, _) => rows.push(Value::Object(m)),
+        }
+        Ok(())
+    }
+
+    fn transactions_at_index(&self, seq: u32, index: u32) -> Res<Transactions> {
+        if seq < self.hot_first()?
+            && let Some(l) = self.blocks.cold_at_index(seq, index).map_err(internal)?
+            && !l.transactions.is_empty()
+        {
+            return Ok(Transactions::Owned(l));
+        }
+        self.transactions(seq)
+    }
+
+    /// The cold XTXH index gives candidates, never a verified match.
+    pub(crate) fn locate_tx(&self, id: &[u8; 32]) -> Res<Option<LocatedTx>> {
+        if let Some((seq, pos)) = self.state.tx_location(id).map_err(internal)? {
+            return Ok(Some(LocatedTx {
+                seq,
+                pos,
+                candidate: None,
+            }));
+        }
+        self.blocks
+            .cold_index()
+            .locate(id, |(seq, pos)| {
+                let candidate = self.blocks.candidate(seq, pos)?;
+                Ok(candidate
+                    .filter(|t| witness_core::shamap::tx_id(&t.tx) == *id)
+                    .map(|t| LocatedTx {
+                        seq,
+                        pos,
+                        candidate: Some(t),
+                    }))
+            })
+            .map_err(internal)
     }
 
     /// Account history positions in [min, max] starting from `start` (inclusive):
@@ -1295,7 +1617,7 @@ impl Engine {
             Ok(self
                 .blocks
                 .cold_index()
-                .account_tx(account, lo, hi, forward, n)
+                .account_page(account, lo, hi, forward, n)
                 .map_err(internal)?
                 .into_iter()
                 .map(|at| AccountTx { at, pos: u32::MAX })
@@ -1428,30 +1750,15 @@ impl Engine {
         // the edge: then the page is empty rather than starting over.
         let start = after.map(|a| after_marker(a, forward));
         let page = match start {
-            Some(None) => crate::state::AccountTxPage {
-                transactions: Vec::new(),
-                marker: None,
-            },
-            start => crate::state::AccountTxPage {
-                transactions: self.account_positions(
-                    &account,
-                    min,
-                    max,
-                    forward,
-                    take,
-                    start.flatten(),
-                )?,
-                marker: None,
-            },
+            Some(None) => Vec::new(),
+            start => self.account_positions(&account, min, max, forward, take, start.flatten())?,
         };
         let binary = as_bool(p.get("binary"));
         // As in Clio, tx_type and mpt_issuance_id filter the page after it is
         // read: a page can come back shorter than limit, with a marker.
         let tx_type = match p.get("tx_type") {
             None => None,
-            Some(Value::String(s)) if definitions().is_transaction_type(s) => {
-                Some(s.to_ascii_lowercase())
-            }
+            Some(Value::String(s)) if definitions().is_transaction_type(s) => Some(s.as_str()),
             Some(Value::String(_)) => return Err(invalid_params("Invalid field 'tx_type'.")),
             Some(_) => return Err(invalid_params("Invalid field 'tx_type', not string.")),
         };
@@ -1466,107 +1773,63 @@ impl Engine {
             ),
             Some(_) => return Err(invalid_params("mpt_issuance_idNotString")),
         };
-        let mut out = Vec::with_capacity(page.transactions.len());
-        self.txs_at(&page.transactions, &mut |t, tx, meta, h| {
-            if tx_type.is_some() || mpt.is_some() {
-                let tj = xrpl_json::transaction(tx).map_err(internal)?;
-                if let Some(want) = &tx_type {
-                    let tt = tj.get("TransactionType").and_then(Value::as_str);
-                    if tt.is_some_and(|tt| !tt.eq_ignore_ascii_case(want)) {
-                        return Ok(());
-                    }
-                }
-                if let Some(id) = &mpt {
-                    let mj = xrpl_json::metadata(meta).map_err(internal)?;
-                    if !references_mpt(&tj, &mj, id) {
-                        return Ok(());
-                    }
-                }
-            }
-            let mut obj = Map::new();
-            if binary {
-                obj.insert(
-                    if api > 1 { "meta_blob" } else { "meta" }.into(),
-                    json!(xrpl_json::hex_upper(meta)),
-                );
-                obj.insert("tx_blob".into(), json!(xrpl_json::hex_upper(tx)));
-                obj.insert("validated".into(), json!(true));
-                obj.insert("ledger_index".into(), json!(t.at.ledger));
-                out.push(Value::Object(obj));
-                return Ok(());
-            }
-            if crate::rawjson::enabled()
-                && let Some((mut tj, m, index)) =
-                    self.expand_text(tx, meta, t.at.ledger, api, true)?
+        let mut out = crate::rawjson::Array::new(page.len());
+        let mut last_header = None;
+        self.txs_at(&page, &mut |position, tx, meta, h| {
+            if let Some(want) = tx_type
+                && let Some(kind) = xrpl_json::transaction_kind(tx).map_err(internal)?
+                && !kind.eq_ignore_ascii_case(want)
             {
-                // Written straight as text: the same JSON as below.
-                let hash = xrpl_json::hex_upper(&witness_core::shamap::tx_id(tx));
-                if let Some(c) = self.ctid(t.at.ledger, index) {
-                    tj.set("ctid", json!(c));
-                }
-                tj.set("date", json!(h.close_time));
-                tj.set("ledger_index", json!(t.at.ledger));
-                if api < 2 {
-                    tj.set("hash", json!(hash));
-                    tj.set("inLedger", json!(t.at.ledger));
-                } else {
-                    obj.insert("ledger_index".into(), json!(t.at.ledger));
-                    obj.insert("hash".into(), json!(hash));
-                    obj.insert("ledger_hash".into(), json!(hex::encode_upper(h.hash())));
-                    obj.insert("close_time_iso".into(), json!(time_iso(h.close_time)));
-                }
-                obj.insert(
-                    "meta".into(),
-                    crate::rawjson::raw(m.into_text().map_err(internal)?),
-                );
-                obj.insert(
-                    if api < 2 { "tx" } else { "tx_json" }.into(),
-                    crate::rawjson::raw(tj.into_text().map_err(internal)?),
-                );
-                obj.insert("validated".into(), json!(true));
-                out.push(Value::Object(obj));
                 return Ok(());
             }
-            let e = self.expand(tx, meta, t.at.ledger, api, false, true)?;
-            let mut tj = e.tx;
-            if let Some(c) = self.ctid(t.at.ledger, e.index) {
-                tj.insert("ctid".into(), json!(c));
-            }
-            tj.insert("date".into(), json!(h.close_time));
-            tj.insert("ledger_index".into(), json!(t.at.ledger));
-            if api < 2 {
-                tj.insert("inLedger".into(), json!(t.at.ledger));
-            } else {
-                obj.insert("ledger_index".into(), json!(t.at.ledger));
-                if let Some(hv) = tj.remove("hash") {
-                    obj.insert("hash".into(), hv);
+            if let Some(id) = &mpt {
+                let tj = xrpl_json::transaction(tx).map_err(internal)?;
+                let mj = xrpl_json::metadata(meta).map_err(internal)?;
+                if !references_mpt(&tj, &mj, id) {
+                    return Ok(());
                 }
-                obj.insert("ledger_hash".into(), json!(hex::encode_upper(h.hash())));
-                obj.insert("close_time_iso".into(), json!(time_iso(h.close_time)));
             }
-            obj.insert("meta".into(), Value::Object(e.meta));
-            obj.insert(
-                if api < 2 { "tx" } else { "tx_json" }.into(),
-                Value::Object(tj),
-            );
-            obj.insert("validated".into(), json!(true));
-            out.push(Value::Object(obj));
-            Ok(())
+            let mut render = |rows: &mut crate::rawjson::Array| {
+                self.tx_result(
+                    tx,
+                    meta,
+                    h,
+                    api,
+                    binary,
+                    TxReply::Account(rows, &mut last_header),
+                )
+            };
+            if binary {
+                return render(&mut out);
+            }
+            self.blocks.rendered_rows.write(
+                crate::rowcache::Row {
+                    view: crate::rowcache::View::Account,
+                    header: h,
+                    index: position.at.index,
+                    tx,
+                    meta,
+                    network: self.network_id,
+                    api,
+                },
+                &mut out,
+                render,
+            )
         })?;
         let mut m = Map::new();
         m.insert("account".into(), json!(xrpl_json::account(&account)));
         m.insert("ledger_index_min".into(), json!(min));
         m.insert("ledger_index_max".into(), json!(max));
         // Full page: marker points to the last returned one, as in Clio.
-        if page.transactions.len() == take
-            && let Some(last) = page.transactions.last()
+        if page.len() == take
+            && let Some(last) = page.last()
         {
             m.insert(
                 "marker".into(),
                 json!({ "ledger": last.at.ledger, "seq": last.at.index }),
             );
         }
-        m.insert("transactions".into(), Value::Array(out));
+        m.insert("transactions".into(), out.finish());
         m.insert("validated".into(), json!(true));
         if let Some(l) = limit {
             m.insert("limit".into(), json!(l.clamp(1, ACCOUNT_TX_LIMIT_MAX)));
@@ -1581,33 +1844,46 @@ impl Engine {
     /// hint, and cold history doesn't know it.
     pub(crate) fn txs_at(&self, list: &[AccountTx], each: &mut TxVisit<'_>) -> Res<()> {
         let hot_first = self.hot_first()?;
-        let wants: Vec<(u32, u32)> = list
+        let wants = list
             .iter()
             .filter(|t| t.at.ledger < hot_first)
-            .map(|t| (t.at.ledger, t.at.index))
-            .collect();
-        let mut cold = self.blocks.cold_transactions(&wants).map_err(internal)?;
-        let mut cache: Option<(u32, Ledger, LedgerHeader)> = None;
-        for t in list {
+            .map(|t| (t.at.ledger, t.at.index));
+        let cold = self.blocks.cold_page(wants).map_err(internal)?;
+        for group in list.chunk_by(|a, b| a.at.ledger == b.at.ledger) {
             crate::limits::check_rpc()?;
-            if cache.as_ref().is_none_or(|(s, _, _)| *s != t.at.ledger) {
-                let l = match cold.remove(&t.at.ledger) {
-                    Some(l) => l,
-                    None => self.ledger(t.at.ledger)?,
-                };
-                let h = LedgerHeader::parse(&l.header).map_err(|e| internal(e.to_string()))?;
-                cache = Some((t.at.ledger, l, h));
+            let seq = group[0].at.ledger;
+            let owned;
+            let l = if let Some(l) = cold.as_ref().and_then(|p| p.get(&seq)) {
+                l
+            } else {
+                owned = self.transactions(seq)?;
+                &owned
+            };
+            let h = LedgerHeader::parse(l.header()).map_err(|e| internal(e.to_string()))?;
+            if h.sequence != seq {
+                return Err(internal("wrong ledger in account history".into()));
             }
-            let Some((_, l, h)) = &cache else { continue };
-            let is = |(_, m): &&(Vec<u8>, Vec<u8>)| tx_index_of(m) == Some(t.at.index);
-            let (tx, meta) =
-                match l.transactions.get(t.pos as usize).filter(is) {
-                    Some(x) => x,
-                    None => l.transactions.iter().find(is).ok_or_else(|| {
-                        internal("no transaction with this TransactionIndex".into())
-                    })?,
+            for (row, t) in group.iter().enumerate() {
+                crate::limits::check_rpc()?;
+                // A missing row or an overlapping hot segment can put a
+                // transaction in a different position. Always check metadata.
+                let hint = if t.pos == u32::MAX {
+                    row
+                } else {
+                    t.pos as usize
                 };
-            each(t, tx, meta, h)?;
+                let (tx, meta) = match l.get(hint) {
+                    Some(pair) if tx_index_of(pair.1) == Some(t.at.index) => pair,
+                    _ => l
+                        .index_position(t.at.index)
+                        .map_err(internal)?
+                        .and_then(|pos| l.get(pos))
+                        .ok_or_else(|| {
+                            internal("no transaction with this TransactionIndex".into())
+                        })?,
+                };
+                each(t, tx, meta, &h)?;
+            }
         }
         Ok(())
     }
@@ -1754,29 +2030,25 @@ impl Engine {
         Ok(m)
     }
 
-    /// `feature` as Clio serves it: the amendments this version knows, each
-    /// with `enabled` read from the Amendments object of the ledger and
-    /// `supported` from the table (crate::amendments). One amendment by
-    /// `feature`, its name or ID; the admin part (`vetoed`) is refused.
-    /// IDs (upper-case hex) in the Amendments object of ledger `seq`.
-    pub(crate) fn enabled_amendments(&self, seq: u32) -> Res<Vec<String>> {
-        let key = keylet(b'f', &[]);
-        Ok(match self.state.get(&key, seq).map_err(internal)? {
-            Some(data) => xrpl_json::ledger_entry(&key, &data)
-                .map_err(internal)?
-                .get("Amendments")
-                .and_then(Value::as_array)
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_uppercase)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            None => Vec::new(),
-        })
+    /// Read the binary IDs at the requested ledger. Check all fields
+    /// as in ledger_entry, without building its JSON or copying the IDs.
+    pub(crate) fn with_amendments<T>(
+        &self,
+        seq: u32,
+        read: impl FnOnce(&[[u8; 32]]) -> T,
+    ) -> Res<T> {
+        let key = crate::unknown::amendments_key();
+        let Some(data) = self.state.get(&key, seq).map_err(internal)? else {
+            return Ok(read(&[]));
+        };
+        let ids = xrpl_json::checked_field(&data, witness_core::stobject::fields::AMENDMENTS)
+            .map_err(internal)?
+            .unwrap_or_default();
+        Ok(read(ids.as_chunks::<32>().0))
     }
 
+    /// `feature` reports support from the definitions and activation
+    /// from the ledger. The admin option `vetoed` is refused.
     fn feature(&self, p: &Map<String, Value>) -> Res<Map<String, Value>> {
         if p.contains_key("vetoed") {
             return Err(rpc_err(
@@ -1790,38 +2062,26 @@ impl Engine {
             Some(Value::String(s)) => Some(s.as_str()),
             Some(_) => return Err(invalid_params("Invalid parameters.")),
         };
-        let all = crate::amendments::AMENDMENTS
-            .iter()
-            .map(|(name, supported)| {
-                (
-                    hex::encode_upper(sha512_half(name.as_bytes())),
-                    *name,
-                    *supported,
-                )
-            });
-        let chosen: Vec<(String, &str, bool)> = match wanted {
-            None => all.collect(),
+        let all = &crate::amendments::FEATURES;
+        let chosen = match wanted {
+            None => all.as_slice(),
             Some(w) => {
-                let one = all
-                    .filter(|(id, name, _)| *name == w || id.eq_ignore_ascii_case(w))
-                    .collect::<Vec<_>>();
-                if one.is_empty() {
-                    return Err(rpc_err("badFeature", 40, "Feature unknown or invalid."));
-                }
-                one
+                let feature = all
+                    .iter()
+                    .find(|f| f.name == w || f.hex.eq_ignore_ascii_case(w))
+                    .ok_or_else(|| rpc_err("badFeature", 40, "Feature unknown or invalid."))?;
+                std::slice::from_ref(feature)
             }
         };
         let seq = self.resolve_old_state(p)?;
         let (_, h) = self.header(seq)?;
-        let enabled = self.enabled_amendments(seq)?;
-        let mut features = Map::new();
-        for (id, name, supported) in chosen {
-            let on = enabled.contains(&id);
-            features.insert(
-                id,
-                json!({"name": name, "enabled": on, "supported": supported}),
-            );
-        }
+        let features = self.with_amendments(seq, |enabled| {
+            chosen.iter().map(|f| {
+                (f.hex.clone(), json!({
+                    "name": f.name, "enabled": enabled.contains(&f.id), "supported": f.supported
+                }))
+            }).collect()
+        })?;
         let mut m = if wanted.is_some() {
             features
         } else {
@@ -1856,21 +2116,21 @@ impl Engine {
         // amendment is in the ledger's Amendments object. On a network
         // started by an xrpld that had already retired the amendment it never
         // gets there, and Clio leaves the flag out.
-        let enabled = self.enabled_amendments(seq)?;
-        let account_flags: Map<String, Value> = ACCOUNT_FLAGS
-            .iter()
-            .filter(|(_, _, amendment)| {
-                amendment
-                    .is_none_or(|a| enabled.contains(&hex::encode_upper(sha512_half(a.as_bytes()))))
-            })
-            .map(|(n, f, _)| ((*n).to_owned(), json!(flags & f != 0)))
-            .collect();
+        let account_flags: Map<String, Value> = self.with_amendments(seq, |ids| {
+            ACCOUNT_FLAGS
+                .iter()
+                .filter(|(_, _, amendment)| {
+                    amendment.is_none_or(|name| crate::amendments::enabled(ids, name))
+                })
+                .map(|(name, flag, _)| ((*name).to_owned(), json!(flags & flag != 0)))
+                .collect()
+        })?;
         let pseudo = ["AMMID", "VaultID", "LoanBrokerID"]
             .iter()
             .find(|f| node.contains_key(**f))
             .map(|f| f.trim_end_matches("ID").to_owned());
         let mut m = Map::new();
-        let signers = if as_bool(p.get("signer_lists")) {
+        if as_bool(p.get("signer_lists")) {
             let k = keylet(b'S', &[&a, &0u32.to_be_bytes()]);
             let mut list = Vec::new();
             if let Some(d) = self.state.get(&k, seq).map_err(internal)? {
@@ -1878,14 +2138,8 @@ impl Engine {
                     xrpl_json::ledger_entry(&k, &d).map_err(internal)?,
                 ));
             }
-            Some(Value::Array(list))
-        } else {
-            None
-        };
-        if api == 1
-            && let Some(s) = &signers
-        {
-            node.insert("signer_lists".into(), s.clone());
+            let dest = if api == 1 { &mut node } else { &mut m };
+            dest.insert("signer_lists".into(), Value::Array(list));
         }
         m.insert("account_data".into(), Value::Object(node));
         m.insert("ledger_hash".into(), json!(hex::encode_upper(h.hash())));
@@ -1895,18 +2149,10 @@ impl Engine {
         if let Some(t) = pseudo {
             m.insert("pseudo_account".into(), json!({ "type": t }));
         }
-        if api > 1
-            && let Some(s) = signers
-        {
-            m.insert("signer_lists".into(), s);
-        }
         Ok(m)
     }
 }
 
-/// The position right after an account_tx marker in the walk direction; `None` means
-/// there is nothing further.
-/// TransactionIndex from metadata.
 /// Methods Clio serves that need little more than a ledger: random,
 /// ledger_index and transaction_entry.
 impl Engine {
@@ -1976,16 +2222,12 @@ impl Engine {
         };
         let seq = self.resolve(p)?;
         let not_found = || rpc_err("transactionNotFound", 29, "Transaction not found.");
-        let at = match self.state.tx_location(&id).map_err(internal)? {
-            Some(at) => Some(at),
-            None => self.cold_tx(&id)?,
-        };
-        let pos = match at {
-            Some((s, pos)) if s == seq => pos,
-            _ => return Err(not_found()),
-        };
-        let l = self.ledger(seq)?;
-        let (tx, meta) = l.transactions.get(pos as usize).ok_or_else(not_found)?;
+        let at = self
+            .locate_tx(&id)?
+            .filter(|at| at.seq == seq)
+            .ok_or_else(not_found)?;
+        let (l, pos) = at.read(self)?;
+        let (tx, meta) = l.get(pos).ok_or_else(not_found)?;
         let (_, h) = self.header(seq)?;
         let e = self.expand(tx, meta, seq, api, false, false)?;
         let mut t = e.tx;
@@ -2008,19 +2250,6 @@ impl Engine {
     }
 }
 
-fn tx_index_of(meta: &[u8]) -> Option<u32> {
-    use witness_core::stobject::{self, FieldId, types};
-    // Canonical metadata starts with TransactionIndex (UInt32 is the lowest
-    // type in it): header 0x20 0x1C, then the value. Parsing all fields walks
-    // AffectedNodes, and a cold account_tx page does that for every
-    // transaction of every ledger it reads. Anything else is parsed in full.
-    if let [0x20, 0x1C, a, b, c, d, ..] = *meta {
-        return Some(u32::from_be_bytes([a, b, c, d]));
-    }
-    let fs = stobject::fields(meta).ok()?;
-    stobject::find(&fs, FieldId::new(types::UINT32, 28)).and_then(stobject::u32_of)
-}
-
 /// A marker past our last ledger came from a server further ahead. Going
 /// forward there is nothing after it here, so the page would be empty with no
 /// marker, which reads as "no more transactions" although we just haven't got
@@ -2033,6 +2262,7 @@ pub(crate) fn marker_in_range(marker: TxPosition, last: u32) -> Res<()> {
     Ok(())
 }
 
+/// Position after an account_tx marker in the walk direction, if any.
 fn after_marker(a: TxPosition, forward: bool) -> Option<TxPosition> {
     if forward {
         match a.index.checked_add(1) {
@@ -2202,6 +2432,31 @@ fn nft_synthetic(tt: &str, tx: &Map<String, Value>, meta: &mut Map<String, Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn expanded_rows_escape_optional_owner_funds_and_keep_key_order() {
+        let row = RowHeader {
+            seq: 42,
+            hash: "A5".repeat(32),
+            time: "2026-01-01T00:00:00Z".into(),
+        };
+        let funds = "1\"2\\3\n";
+        let mut out = Vec::new();
+        row.write_row(
+            &mut out,
+            &[0xff; 32],
+            xrpl_json::TextObject::decode(&[]).unwrap(),
+            xrpl_json::TextObject::decode(&[]).unwrap(),
+            Some(funds),
+        )
+        .unwrap();
+        let expected = json!({
+            "validated": true, "ledger_index": 42, "hash": "FF".repeat(32),
+            "ledger_hash": row.hash, "close_time_iso": row.time, "tx_json": {},
+            "meta": {}, "owner_funds": funds
+        });
+        assert_eq!(out, serde_json::to_vec(&expected).unwrap());
+    }
 
     #[test]
     fn tx_window_follows_clio() {

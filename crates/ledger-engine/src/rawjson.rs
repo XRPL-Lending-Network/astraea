@@ -71,11 +71,62 @@ fn as_raw(m: &Map<String, Value>) -> Option<&str> {
     }
 }
 
+/// Release each completed element as soon as it has been written. Building
+/// a full ledger as a tree would keep every map and spare buffer alive
+/// until the transport serialized the response.
+#[derive(Debug)]
+pub(crate) enum Array {
+    Values(Vec<Value>),
+    Text(Vec<u8>),
+}
+
+impl Array {
+    pub(crate) fn new(count: usize) -> Self {
+        if enabled() {
+            Self::Text(vec![b'['])
+        } else {
+            Self::Values(Vec::with_capacity(count))
+        }
+    }
+
+    /// Start one element when the caller has a direct JSON writer.
+    pub(crate) fn next_text(&mut self) -> Option<&mut Vec<u8>> {
+        let Self::Text(out) = self else { return None };
+        if out.len() > 1 {
+            out.push(b',');
+        }
+        Some(out)
+    }
+
+    pub(crate) fn push(&mut self, value: Value) {
+        if let Some(out) = self.next_text() {
+            write(&value, out);
+        } else if let Self::Values(values) = self {
+            values.push(value);
+        }
+    }
+
+    pub(crate) fn finish(self) -> Value {
+        match self {
+            Self::Values(values) => Value::Array(values),
+            Self::Text(mut out) => {
+                out.push(b']');
+                raw(out)
+            }
+        }
+    }
+}
+
 /// Compact JSON, as `serde_json::to_writer` writes it, with raw text copied in.
 pub fn write(v: &Value, out: &mut Vec<u8>) {
     match v {
         Value::Object(m) => {
             if let Some(t) = as_raw(m) {
+                // Leave room for the enclosing response after a large
+                // array. Otherwise a single closing brace can double it.
+                if t.len() > out.capacity() {
+                    out.reserve(t.len() + 1024);
+                }
                 out.extend_from_slice(t.as_bytes());
                 return;
             }
@@ -144,6 +195,31 @@ mod tests {
         let v = json!({"x": raw(br#"{"k":[1,2]}"#.to_vec()), "y": 1});
         assert_eq!(to_string(&v), r#"{"x":{"k":[1,2]},"y":1}"#);
         assert_eq!(materialize(v), json!({"x": {"k": [1, 2]}, "y": 1}));
+    }
+
+    #[test]
+    fn arrays_keep_order_and_escaping_in_both_modes() {
+        let expected = json!([{"key":"a\"b\n"}, [true, null], 3]);
+        for empty in [true, false] {
+            let build = || {
+                let mut a = Array::new(3);
+                if !empty {
+                    a.push(expected[0].clone());
+                    if let Some(out) = a.next_text() {
+                        out.extend_from_slice(b"[true,null]");
+                    } else {
+                        a.push(expected[1].clone());
+                    }
+                    a.push(json!(3));
+                }
+                a.finish()
+            };
+            let plain = build();
+            let wire = with(build);
+            assert_eq!(plain, if empty { json!([]) } else { expected.clone() });
+            assert_eq!(to_string(&wire), serde_json::to_string(&plain).unwrap());
+            assert_eq!(materialize(wire), plain);
+        }
     }
 
     #[test]

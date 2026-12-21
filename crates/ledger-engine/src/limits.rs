@@ -20,6 +20,24 @@ thread_local! {
     static NO_OLD_STATE: Cell<bool> = const { Cell::new(false) };
 }
 
+/// A single budget for the extra readers of state and cold history.
+/// The calling thread always participates. On contention it continues
+/// on its own, without queueing behind another request.
+pub(crate) fn read_helpers(max: usize) -> Option<tokio::sync::SemaphorePermit<'static>> {
+    static HELPERS: std::sync::LazyLock<tokio::sync::Semaphore> = std::sync::LazyLock::new(|| {
+        let cores = std::thread::available_parallelism().map_or(1, usize::from);
+        tokio::sync::Semaphore::new(cores.saturating_sub(1))
+    });
+    if max == 0 {
+        return None;
+    }
+    let n = HELPERS.available_permits().min(max);
+    if n == 0 {
+        return None;
+    }
+    HELPERS.try_acquire_many(n as u32).ok()
+}
+
 /// The error text that carries an exceeded limit through modules whose errors
 /// are strings; `api::internal` turns it back into `tooBusy`.
 pub const EXCEEDED: &str = "request time limit exceeded";

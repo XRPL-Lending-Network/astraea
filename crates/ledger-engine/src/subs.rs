@@ -22,6 +22,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use axum::extract::ws::Utf8Bytes;
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -63,8 +64,10 @@ struct Sub {
     book_changes: bool,
     validations: bool,
     manifests: bool,
-    accounts: HashSet<AccountId>,
-    out: mpsc::Sender<String>,
+    // Publishing a ledger holds a snapshot. Only a subscription change
+    // during that window needs to copy the account set.
+    accounts: Arc<HashSet<AccountId>>,
+    out: mpsc::Sender<Utf8Bytes>,
 }
 
 /// Subscribers of all sessions.
@@ -161,7 +164,7 @@ pub fn parse(p: &Map<String, Value>) -> Result<Request, RpcError> {
 
 impl Hub {
     /// New session: its id and message queue.
-    pub fn join(&self) -> (u64, mpsc::Receiver<String>) {
+    pub fn join(&self) -> (u64, mpsc::Receiver<Utf8Bytes>) {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (out, rx) = mpsc::channel(QUEUE);
         self.lock().insert(
@@ -174,7 +177,7 @@ impl Hub {
                 book_changes: false,
                 validations: false,
                 manifests: false,
-                accounts: HashSet::new(),
+                accounts: Arc::default(),
                 out,
             },
         );
@@ -243,7 +246,9 @@ impl Hub {
             s.book_changes |= r.book_changes;
             s.validations |= r.validations;
             s.manifests |= r.manifests;
-            s.accounts.extend(r.accounts.iter().copied());
+            if !r.accounts.is_empty() {
+                Arc::make_mut(&mut s.accounts).extend(r.accounts.iter().copied());
+            }
         }
     }
 
@@ -254,8 +259,11 @@ impl Hub {
             s.book_changes &= !r.book_changes;
             s.validations &= !r.validations;
             s.manifests &= !r.manifests;
-            for a in &r.accounts {
-                s.accounts.remove(a);
+            if !r.accounts.is_empty() {
+                let accounts = Arc::make_mut(&mut s.accounts);
+                for a in &r.accounts {
+                    accounts.remove(a);
+                }
             }
         }
     }
@@ -272,15 +280,15 @@ impl Hub {
 
     /// Sends to the session queue; if the queue is full or closed, the session
     /// is disconnected (its queue is closed together with the entry).
-    fn deliver(&self, targets: &[(u64, String)]) {
+    fn deliver(&self, targets: Vec<(u64, Utf8Bytes)>) {
         let mut dead = Vec::new();
         {
             let g = self.lock();
             for (id, msg) in targets {
-                if let Some(s) = g.get(id)
-                    && s.out.try_send(msg.clone()).is_err()
+                if let Some(s) = g.get(&id)
+                    && s.out.try_send(msg).is_err()
                 {
-                    dead.push(*id);
+                    dead.push(id);
                 }
             }
         }
@@ -302,7 +310,7 @@ impl Hub {
     fn node_message(
         &self,
         text: &str,
-        seen: &mut (HashSet<String>, std::collections::VecDeque<String>),
+        seen: &mut (HashSet<Arc<str>>, std::collections::VecDeque<Arc<str>>),
     ) {
         let Ok(v) = serde_json::from_str::<Value>(text) else {
             return;
@@ -315,16 +323,19 @@ impl Hub {
         let Some(key) = key.and_then(Value::as_str) else {
             return;
         };
-        if !seen.0.insert(key.to_owned()) {
+        if seen.0.contains(key) {
             return;
         }
-        seen.1.push_back(key.to_owned());
+        let key: Arc<str> = Arc::from(key);
+        seen.0.insert(key.clone());
+        seen.1.push_back(key);
         if seen.1.len() > SEEN_STREAM_MESSAGES
             && let Some(old) = seen.1.pop_front()
         {
             seen.0.remove(&old);
         }
-        let targets: Vec<(u64, String)> = self
+        let mut message = None;
+        let targets: Vec<(u64, Utf8Bytes)> = self
             .lock()
             .iter()
             .filter(|(_, s)| {
@@ -334,10 +345,17 @@ impl Hub {
                     s.manifests
                 }
             })
-            .map(|(id, _)| (*id, text.to_owned()))
+            .map(|(id, _)| {
+                (
+                    *id,
+                    message
+                        .get_or_insert_with(|| Utf8Bytes::from(text.to_owned()))
+                        .clone(),
+                )
+            })
             .collect();
         if !targets.is_empty() {
-            self.deliver(&targets);
+            self.deliver(targets);
         }
     }
 }
@@ -523,7 +541,7 @@ struct Wants {
     ledger: bool,
     transactions: bool,
     book_changes: bool,
-    accounts: HashSet<AccountId>,
+    accounts: Arc<HashSet<AccountId>>,
 }
 
 /// Messages for ledger `seq` to subscribers.
@@ -541,24 +559,30 @@ fn publish(engine: &Engine, hub: &Hub, seq: u32) -> Res<()> {
             accounts: s.accounts.clone(),
         })
         .collect();
-    let l = engine.ledger(seq)?;
+    let l = engine.transactions(seq)?;
     if subs.iter().any(|s| s.ledger) {
-        let msg = Value::Object(engine.ledger_stream(seq, Some(l.transactions.len()))?).to_string();
-        let targets: Vec<(u64, String)> = subs
+        let msg: Utf8Bytes = Value::Object(engine.ledger_stream(seq, Some(l.iter().len()))?)
+            .to_string()
+            .into();
+        let targets: Vec<_> = subs
             .iter()
             .filter(|s| s.ledger)
             .map(|s| (s.id, msg.clone()))
             .collect();
-        hub.deliver(&targets);
+        hub.deliver(targets);
+    }
+    let transactions = subs
+        .iter()
+        .any(|s| s.transactions || !s.accounts.is_empty());
+    let books = subs.iter().any(|s| s.book_changes);
+    if !transactions && !books {
+        return Ok(());
     }
     let (_, h) = engine.header(seq)?;
-    if subs
-        .iter()
-        .any(|s| s.transactions || !s.accounts.is_empty())
-    {
+    if transactions {
         publish_transactions(engine, hub, seq, &h, &l, &subs);
     }
-    if subs.iter().any(|s| s.book_changes) {
+    if books {
         let mut m = Map::new();
         m.insert("type".into(), json!("bookChanges"));
         m.insert("ledger_index".into(), json!(seq));
@@ -566,15 +590,15 @@ fn publish(engine: &Engine, hub: &Hub, seq: u32) -> Res<()> {
         m.insert("ledger_time".into(), json!(h.close_time));
         m.insert(
             "changes".into(),
-            Value::Array(crate::bookchanges::compute(&l.transactions)),
+            Value::Array(crate::bookchanges::from_pairs(l.iter())?),
         );
-        let msg = Value::Object(m).to_string();
-        let targets: Vec<(u64, String)> = subs
+        let msg: Utf8Bytes = Value::Object(m).to_string().into();
+        let targets: Vec<_> = subs
             .iter()
             .filter(|s| s.book_changes)
             .map(|s| (s.id, msg.clone()))
             .collect();
-        hub.deliver(&targets);
+        hub.deliver(targets);
     }
     Ok(())
 }
@@ -584,13 +608,13 @@ fn publish_transactions(
     hub: &Hub,
     seq: u32,
     h: &LedgerHeader,
-    l: &crate::ledger::Ledger,
+    l: &crate::history::Transactions,
     subs: &[Wants],
 ) {
-    let mut txs = Vec::with_capacity(l.transactions.len());
+    let mut txs = Vec::with_capacity(l.iter().len());
     // A transaction that fails to parse is skipped on its own; subscribers still
     // get the rest of the ledger's transactions.
-    for (tx, meta) in &l.transactions {
+    for (tx, meta) in l.iter() {
         match affected_accounts(meta) {
             Ok((index, accounts)) => txs.push((index, tx, meta, accounts)),
             Err(e) => warn!("subscriptions: ledger {seq}, transaction skipped: {e}"),
@@ -598,24 +622,19 @@ fn publish_transactions(
     }
     txs.sort_by_key(|t| t.0);
     for (_, tx, meta, accounts) in txs {
-        let to: Vec<&Wants> = subs
+        // One immutable UTF-8 buffer per API version, shared all the way
+        // from this publisher through each bounded queue to the socket.
+        let mut by_api: [Option<Utf8Bytes>; 2] = [None, None];
+        let mut targets = Vec::new();
+        for s in subs
             .iter()
             .filter(|s| s.transactions || accounts.iter().any(|a| s.accounts.contains(a)))
-            .collect();
-        if to.is_empty() {
-            continue;
-        }
-        let mut by_api: HashMap<u32, String> = HashMap::new();
-        let mut targets = Vec::with_capacity(to.len());
-        for s in to {
-            let msg = match by_api.get(&s.api) {
-                Some(m) => m.clone(),
+        {
+            let slot = &mut by_api[usize::from(s.api >= 2)];
+            let msg = match slot {
+                Some(m) => m,
                 None => match engine.tx_stream(seq, h, tx, meta, s.api) {
-                    Ok(m) => {
-                        let m = Value::Object(m).to_string();
-                        by_api.insert(s.api, m.clone());
-                        m
-                    }
+                    Ok(m) => slot.insert(Value::Object(m).to_string().into()),
                     Err(e) => {
                         warn!(
                             "subscriptions: ledger {seq}, transaction skipped: {}",
@@ -625,9 +644,12 @@ fn publish_transactions(
                     }
                 },
             };
-            targets.push((s.id, msg));
+            targets.push((s.id, msg.clone()));
         }
-        hub.deliver(&targets);
+        if targets.is_empty() {
+            continue;
+        }
+        hub.deliver(targets);
     }
 }
 
@@ -719,6 +741,31 @@ mod tests {
     }
 
     #[test]
+    fn subscribers_share_the_payload_and_keep_independent_queues() {
+        let hub = Hub::default();
+        let (a, mut first) = hub.join();
+        let (b, mut second) = hub.join();
+        let request = Request {
+            validations: true,
+            accounts: vec![[1; 20]],
+            ..Request::default()
+        };
+        hub.subscribe(a, &request, 1, 0);
+        hub.subscribe(b, &request, 2, 0);
+        let snapshot = hub.lock()[&a].accounts.clone();
+        let mut seen = (HashSet::new(), std::collections::VecDeque::new());
+        let text = r#"{"type":"validationReceived","data":"ABC"}"#;
+        hub.node_message(text, &mut seen);
+        hub.unsubscribe(a, &request);
+        let (x, y) = (first.try_recv().unwrap(), second.try_recv().unwrap());
+        assert_eq!(x.as_str(), text);
+        assert_eq!(x.as_ptr(), y.as_ptr());
+        assert!(snapshot.contains(&[1; 20]));
+        assert_eq!(hub.accounts_of(a), 0);
+        assert_eq!(hub.accounts_of(b), 1);
+    }
+
+    #[test]
     fn requests_parse_with_clio_errors() {
         let err = |v: Value| parse(&p(v)).unwrap_err();
         assert_eq!(err(json!({"streams": "ledger"})).message, "streamsNotArray");
@@ -765,8 +812,8 @@ mod tests {
         hub.wait_for_room(Duration::from_secs(5));
         assert!(t.elapsed() < Duration::from_secs(1));
         // Over half full: waits, but no longer than told.
-        let fill: Vec<(u64, String)> = (0..QUEUE / 2 + 1).map(|_| (a, "y".into())).collect();
-        hub.deliver(&fill);
+        let fill: Vec<(u64, Utf8Bytes)> = (0..QUEUE / 2 + 1).map(|_| (a, "y".into())).collect();
+        hub.deliver(fill);
         let t = std::time::Instant::now();
         hub.wait_for_room(Duration::from_millis(100));
         assert!(t.elapsed() >= Duration::from_millis(100));
@@ -791,10 +838,10 @@ mod tests {
         assert!(hub.wants_anything());
         let st = hub.stats();
         assert_eq!((st.ledger, st.transactions, st.dropped), (1, 0, 0));
-        hub.deliver(&[(a, "x".into())]);
+        hub.deliver(vec![(a, "x".into())]);
         assert_eq!(rx.try_recv().unwrap(), "x");
-        let flood: Vec<(u64, String)> = (0..=QUEUE).map(|_| (a, "y".into())).collect();
-        hub.deliver(&flood);
+        let flood: Vec<(u64, Utf8Bytes)> = (0..=QUEUE).map(|_| (a, "y".into())).collect();
+        hub.deliver(flood);
         assert!(!hub.wants_anything());
         assert_eq!(
             hub.stats(),

@@ -508,8 +508,9 @@ fn amm_account_field(p: &Map<String, Value>, name: &str) -> Res<Option<[u8; 20]>
 impl Engine {
     fn view(&self, seq: u32) -> Res<View<'_>> {
         let (_, reserve, inc) = self.fee_drops(seq)?.unwrap_or((10, 10_000_000, 2_000_000));
-        let fix = hex::encode_upper(sha512_half(b"fixFrozenLPTokenTransfer"));
-        let lp_freeze_fix = self.enabled_amendments(seq)?.contains(&fix);
+        let lp_freeze_fix = self.with_amendments(seq, |ids| {
+            crate::amendments::enabled(ids, "fixFrozenLPTokenTransfer")
+        })?;
         Ok(View {
             engine: self,
             seq,

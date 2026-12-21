@@ -174,37 +174,25 @@ pub(crate) fn u32_field(node: &Map<String, Value>, field: &str) -> u64 {
     node.get(field).and_then(Value::as_u64).unwrap_or(0)
 }
 
-/// Directory page: entry keys and the next page number.
-fn dir_page(key: &[u8; 32], data: &[u8]) -> Res<(Vec<[u8; 32]>, u64)> {
-    dir_page_links(key, data).map(|(indexes, next, _)| (indexes, next))
-}
-
-/// Directory page: entry keys, the next page number and the previous one
-/// (on the root, the number of the last page).
-fn dir_page_links(key: &[u8; 32], data: &[u8]) -> Res<(Vec<[u8; 32]>, u64, u64)> {
-    let node = xrpl_json::ledger_entry(key, data).map_err(internal)?;
-    // Indexes is required on a directory page (it may be empty); if it is missing or
-    // holds something other than keys, the state is corrupt, not an empty page.
+/// Borrow a directory page's keys and read its links as stored. The
+/// root's IndexPrevious is the number of the last page.
+fn dir_page_links<'a>(key: &[u8; 32], data: &'a [u8]) -> Res<(&'a [[u8; 32]], u64, u64)> {
+    use witness_core::stobject::{types, u64_of};
+    let (mut keys, mut next, mut previous) = (None, 0, 0);
+    xrpl_json::checked_fields(data, |f| match (f.id.type_code, f.id.field_code) {
+        (types::VECTOR256, 1) => keys = Some(f.value),
+        (types::UINT64, 1) => next = u64_of(f.value).unwrap_or(0),
+        (types::UINT64, 2) => previous = u64_of(f.value).unwrap_or(0),
+        _ => {}
+    })
+    .map_err(internal)?;
+    // An empty vector is valid, a missing one or partial key is not.
     let broken = || corrupt(key, "directory page without Indexes");
-    let indexes = node
-        .get("Indexes")
-        .and_then(Value::as_array)
-        .ok_or_else(broken)?
-        .iter()
-        .map(|v| {
-            v.as_str()
-                .and_then(|s| hex::decode(s).ok())
-                .and_then(|b| <[u8; 32]>::try_from(b).ok())
-                .ok_or_else(broken)
-        })
-        .collect::<Res<Vec<_>>>()?;
-    let link = |f: &str| {
-        node.get(f)
-            .and_then(Value::as_str)
-            .and_then(|s| u64::from_str_radix(s, 16).ok())
-            .unwrap_or(0)
-    };
-    Ok((indexes, link("IndexNext"), link("IndexPrevious")))
+    let (keys, tail) = keys.ok_or_else(broken)?.as_chunks::<32>();
+    if !tail.is_empty() {
+        return Err(broken());
+    }
+    Ok((keys, next, previous))
 }
 
 /// Most directory pages read ahead at once by a long walk.
@@ -218,33 +206,12 @@ pub(crate) fn corrupt(key: &[u8; 32], what: &str) -> RpcError {
     internal(format!("corrupt_state: {what}: {}", hex::encode_upper(key)))
 }
 
-/// Amount of a required object field: missing means corrupt state.
-fn required_amount(node: &Map<String, Value>, field: &str, key: &[u8; 32]) -> Res<String> {
-    match node.get(field) {
-        Some(v @ (Value::Object(_) | Value::String(_))) => Ok(amount_value(Some(v))),
-        _ => Err(corrupt(key, &format!("missing {field}"))),
-    }
-}
-
 /// Directory page key: the root, or page number `n`.
 fn dir_page_key(root: &[u8; 32], n: u64) -> [u8; 32] {
     if n == 0 {
         *root
     } else {
         keylet(b'd', &[root, &n.to_be_bytes()])
-    }
-}
-
-/// Amount object in account_lines and account_offers responses: the value as text.
-fn amount_value(v: Option<&Value>) -> String {
-    match v {
-        Some(Value::Object(o)) => o
-            .get("value")
-            .and_then(Value::as_str)
-            .unwrap_or("0")
-            .to_owned(),
-        Some(Value::String(s)) => s.clone(),
-        _ => "0".into(),
     }
 }
 
@@ -336,11 +303,16 @@ impl Engine {
 
         let root = keylet(b'O', &[account]);
         let (keys, next_cursor) = self.dir_walk(&root, seq, limit, marker, hint)?;
-        let objects = self.state.get_many(&keys, seq).map_err(internal)?;
-        for (key, data) in keys.iter().zip(objects) {
-            crate::limits::check_rpc()?;
-            let data = data.ok_or_else(|| corrupt(key, "object from the directory is missing"))?;
-            visit(key, &data)?;
+        // A gateway can own hundreds of thousands of objects. Release
+        // one batch before reading the next, in directory order.
+        for batch in keys.chunks(8192) {
+            let objects = self.state.get_many(batch, seq).map_err(internal)?;
+            for (key, data) in batch.iter().zip(objects) {
+                crate::limits::check_rpc()?;
+                let data =
+                    data.ok_or_else(|| corrupt(key, "object from the directory is missing"))?;
+                visit(key, &data)?;
+            }
         }
         Ok(next_cursor.map(|(k, n)| cursor_text(&k, n)))
     }
@@ -365,36 +337,37 @@ impl Engine {
         let mut page = if found { 0 } else { u64::from(hint) };
         let mut number = hint;
         let mut next_cursor = None;
-        if !found {
-            let k = dir_page_key(&root, page);
-            let data = self.fetch(&k, seq)?.ok_or_else(invalid_marker)?;
-            if !dir_page(&k, &data)?.0.contains(&marker) {
-                return Err(invalid_marker());
-            }
-        }
         let mut visited = std::collections::HashSet::new();
         // Pages read ahead: a long walk from the root reads the pages the
         // root says exist in parallel instead of one after another. xrpld
         // numbers new pages after the last one, so every page has a number
         // up to the root's IndexPrevious; a page missing here is read as usual.
-        let mut ahead: std::collections::HashMap<u64, Vec<u8>> = std::collections::HashMap::new();
+        let mut ahead: Vec<Option<Vec<u8>>> = Vec::new();
         loop {
             crate::limits::check_rpc()?;
             let k = dir_page_key(&root, page);
             if !visited.insert(page) {
                 return Err(corrupt(&k, "owner directory pages form a cycle"));
             }
-            let data = match ahead.remove(&page) {
+            let cached = page
+                .checked_sub(1)
+                .and_then(|n| usize::try_from(n).ok())
+                .and_then(|i| ahead.get_mut(i))
+                .and_then(Option::take);
+            let data = match cached {
                 Some(d) => Some(d),
                 None => self.fetch(&k, seq)?,
             };
             let Some(data) = data else {
                 // No root: the account has no objects. A missing page that
                 // IndexNext points to means corrupt state.
+                if !found {
+                    return Err(invalid_marker());
+                }
                 if page == 0 && marker == [0; 32] {
                     break;
                 }
-                if found && marker == [0; 32] {
+                if marker == [0; 32] {
                     return Err(corrupt(&k, "IndexNext points to a nonexistent page"));
                 }
                 return Err(invalid_params("Owner directory not found."));
@@ -408,28 +381,23 @@ impl Engine {
                     .min(u64::from(limit / 16).saturating_add(2))
                     .min(PREFETCH_PAGES);
                 if want >= PREFETCH_FROM {
-                    let numbers: Vec<u64> = (1..=want).collect();
-                    let keys: Vec<[u8; 32]> =
-                        numbers.iter().map(|n| dir_page_key(&root, *n)).collect();
-                    let pages = self.state.get_many(&keys, seq).map_err(internal)?;
-                    for (n, d) in numbers.into_iter().zip(pages) {
-                        if let Some(d) = d {
-                            ahead.insert(n, d);
-                        }
-                    }
+                    let keys: Vec<_> = (1..=want).map(|n| dir_page_key(&root, n)).collect();
+                    ahead = self.state.get_many(&keys, seq).map_err(internal)?;
                 }
             }
-            for key in indexes {
-                if !found {
-                    found = key == marker;
-                    continue;
-                }
-                keys.push(key);
-                limit -= 1;
-                if limit == 0 {
-                    break;
-                }
-            }
+            let indexes = if found {
+                indexes
+            } else {
+                let offset = indexes
+                    .iter()
+                    .position(|k| k == &marker)
+                    .ok_or_else(invalid_marker)?;
+                found = true;
+                &indexes[offset + 1..]
+            };
+            let take = indexes.len().min(limit as usize);
+            keys.extend_from_slice(&indexes[..take]);
+            limit -= take as u32;
             if limit == 0 {
                 next_cursor = keys.last().map(|k| (*k, number));
                 break;
@@ -511,18 +479,9 @@ impl Engine {
         // Since Clio 2.9 the NFT pages are walked only when the filter can
         // keep them; before, they took up part of `limit` for any type.
         let nft = only.is_none_or(|o| o == "NFTokenPage");
-        let mut objects = Vec::new();
+        let mut objects = crate::rawjson::Array::new(limit as usize);
         let marker = self.owned(&account, seq, limit, cursor, nft, &mut |k, d| {
-            let mut node = xrpl_json::ledger_entry(k, d).map_err(internal)?;
-            if keep(
-                node.get("LedgerEntryType")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default(),
-            ) {
-                gravatar(&mut node);
-                objects.push(Value::Object(node));
-            }
-            Ok(())
+            state_row(&mut objects, k, d, false, keep)
         })?;
         let mut m = Map::new();
         m.insert("ledger_hash".into(), json!(hex::encode_upper(hash)));
@@ -530,7 +489,7 @@ impl Engine {
         m.insert("validated".into(), json!(true));
         m.insert("limit".into(), json!(limit));
         m.insert("account".into(), p["account"].clone());
-        m.insert("account_objects".into(), Value::Array(objects));
+        m.insert("account_objects".into(), objects.finish());
         if let Some(mk) = marker {
             m.insert("marker".into(), json!(mk));
         }
@@ -547,14 +506,13 @@ impl Engine {
             .transpose()?;
         let ignore_default = strict_bool(p, "ignore_default").map_err(spelled_out)?;
         let (account, seq, hash) = self.owner_at(p, true).map_err(spelled_out)?;
-        let mut lines = Vec::new();
+        let mut lines = crate::rawjson::Array::new(limit as usize);
         let marker = self.owned(&account, seq, limit, cursor, false, &mut |k, d| {
-            let node = xrpl_json::ledger_entry(k, d).map_err(internal)?;
-            if node.get("LedgerEntryType").and_then(Value::as_str) != Some("RippleState") {
-                return Ok(());
-            }
-            if let Some(line) = line(k, &node, &account, peer.as_ref(), ignore_default)? {
-                lines.push(line);
+            if xrpl_json::ledger_kind(d).map_err(internal)? == Some("RippleState")
+                && let Some(row) =
+                    crate::trustlines::account_line(k, d, &account, peer.as_ref(), ignore_default)?
+            {
+                lines.push(row);
             }
             Ok(())
         })?;
@@ -564,7 +522,7 @@ impl Engine {
         m.insert("ledger_index".into(), json!(seq));
         m.insert("validated".into(), json!(true));
         m.insert("limit".into(), json!(limit));
-        m.insert("lines".into(), Value::Array(lines));
+        m.insert("lines".into(), lines.finish());
         if let Some(mk) = marker {
             m.insert("marker".into(), json!(mk));
         }
@@ -577,8 +535,8 @@ impl Engine {
         let (account, seq, hash) = self.owner_of(p)?;
         let mut offers = Vec::new();
         let marker = self.owned(&account, seq, limit, cursor, false, &mut |k, d| {
-            let node = xrpl_json::ledger_entry(k, d).map_err(internal)?;
-            if node.get("LedgerEntryType").and_then(Value::as_str) == Some("Offer") {
+            if xrpl_json::ledger_kind(d).map_err(internal)? == Some("Offer") {
+                let node = xrpl_json::ledger_entry(k, d).map_err(internal)?;
                 offers.push(offer(k, &node)?);
             }
             Ok(())
@@ -609,8 +567,8 @@ impl Engine {
         let issuer = json!(xrpl_json::account(&account));
         let mut issuances = Vec::new();
         let marker = self.owned(&account, seq, limit, cursor, false, &mut |k, d| {
-            let node = xrpl_json::ledger_entry(k, d).map_err(internal)?;
-            if node.get("LedgerEntryType").and_then(Value::as_str) == Some("MPTokenIssuance") {
+            if xrpl_json::ledger_kind(d).map_err(internal)? == Some("MPTokenIssuance") {
+                let node = xrpl_json::ledger_entry(k, d).map_err(internal)?;
                 issuances.push(mpt_issuance(&account, &node, &issuer));
             }
             Ok(())
@@ -633,8 +591,8 @@ impl Engine {
         let (account, seq, hash) = self.owner_at(p, true).map_err(spelled_out)?;
         let mut tokens = Vec::new();
         let marker = self.owned(&account, seq, limit, cursor, false, &mut |k, d| {
-            let node = xrpl_json::ledger_entry(k, d).map_err(internal)?;
-            if node.get("LedgerEntryType").and_then(Value::as_str) == Some("MPToken") {
+            if xrpl_json::ledger_kind(d).map_err(internal)? == Some("MPToken") {
+                let node = xrpl_json::ledger_entry(k, d).map_err(internal)?;
                 tokens.push(mptoken(k, &node));
             }
             Ok(())
@@ -759,7 +717,7 @@ impl Engine {
             DATA_LIMIT_JSON
         };
         let take = limit.unwrap_or(cap).min(cap) as usize;
-        let mut state = Vec::new();
+        let mut state = crate::rawjson::Array::new(take);
         let mut last = None;
         let mut count = 0;
         for item in self.state.objects_page(seq, marker.as_ref()) {
@@ -767,20 +725,9 @@ impl Engine {
             let (k, d) = item.map_err(internal)?;
             count += 1;
             last = Some(k);
-            let node = xrpl_json::ledger_entry(&k, &d).map_err(internal)?;
-            let t = node.get("LedgerEntryType").and_then(Value::as_str);
-            if only.is_none_or(|o| Some(o) == t) {
-                if binary {
-                    state.push(json!({
-                        "data": hex::encode_upper(&d),
-                        "index": hex::encode_upper(k),
-                    }));
-                } else {
-                    let mut node = node;
-                    gravatar(&mut node);
-                    state.push(Value::Object(node));
-                }
-            }
+            state_row(&mut state, &k, &d, binary, |kind| {
+                only.is_none_or(|o| o == kind)
+            })?;
             if count == take {
                 break;
             }
@@ -788,7 +735,7 @@ impl Engine {
         m.insert("ledger_hash".into(), json!(hex::encode_upper(h.hash())));
         m.insert("ledger_index".into(), json!(seq));
         m.insert("validated".into(), json!(true));
-        m.insert("state".into(), Value::Array(state));
+        m.insert("state".into(), state.finish());
         // As in Clio: once limit is reached, marker points to the last one, even if nothing
         // follows.
         if count == take
@@ -800,108 +747,46 @@ impl Engine {
     }
 }
 
-/// A trust line as seen by `account`: Clio's `AccountLinesHandler::addLine`.
-fn line(
+/// The same state objects appear in ledger_data and account_objects.
+/// Check the fields before filtering, then serialize only the matches.
+fn state_row(
+    rows: &mut crate::rawjson::Array,
     key: &[u8; 32],
-    node: &Map<String, Value>,
-    account: &[u8; 20],
-    peer: Option<&[u8; 20]>,
-    ignore_default: bool,
-) -> Res<Option<Value>> {
-    const LOW_RESERVE: u64 = 0x0001_0000;
-    const HIGH_RESERVE: u64 = 0x0002_0000;
-    const LOW_AUTH: u64 = 0x0004_0000;
-    const HIGH_AUTH: u64 = 0x0008_0000;
-    const LOW_NO_RIPPLE: u64 = 0x0010_0000;
-    const HIGH_NO_RIPPLE: u64 = 0x0020_0000;
-    const LOW_FREEZE: u64 = 0x0040_0000;
-    const HIGH_FREEZE: u64 = 0x0080_0000;
-    const LOW_DEEP_FREEZE: u64 = 0x0200_0000;
-    const HIGH_DEEP_FREEZE: u64 = 0x0400_0000;
-
-    let flags = u32_field(node, "Flags");
-    let issuer = |f: &str| -> Res<String> {
-        node.get(f)
-            .and_then(|v| v.get("issuer"))
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| corrupt(key, &format!("trust line without {f}")))
-    };
-    let (low, high) = (issuer("LowLimit")?, issuer("HighLimit")?);
-    let me = xrpl_json::account(account);
-    let view_lowest = low == me;
-    if ignore_default {
-        let reserve = if view_lowest {
-            LOW_RESERVE
+    data: &[u8],
+    binary: bool,
+    keep: impl FnOnce(&str) -> bool,
+) -> Res<()> {
+    let kind = xrpl_json::ledger_kind(data)
+        .map_err(internal)?
+        .unwrap_or_default();
+    if !keep(kind) {
+        return Ok(());
+    }
+    if binary {
+        if let Some(buf) = rows.next_text() {
+            buf.extend_from_slice(br#"{"data":"#);
+            xrpl_json::write_hex(data, buf);
+            buf.extend_from_slice(br#","index":"#);
+            xrpl_json::write_hex(key, buf);
+            buf.push(b'}');
         } else {
-            HIGH_RESERVE
-        };
-        if flags & reserve == 0 {
-            return Ok(None);
+            rows.push(json!({"data":xrpl_json::hex_upper(data),"index":xrpl_json::hex_upper(key)}));
         }
-    }
-    let peer_id = if view_lowest { &high } else { &low };
-    if let Some(p) = peer
-        && xrpl_json::account(p) != *peer_id
+    } else if !matches!(kind, "AccountRoot" | "MPTokenIssuance")
+        && let Some(buf) = rows.next_text()
     {
-        return Ok(None);
+        let mut obj = xrpl_json::TextObject::decode(data).map_err(internal)?;
+        obj.set("index", Value::String(xrpl_json::hex_upper(key)));
+        obj.write(buf).map_err(internal)?;
+    } else {
+        // The two special types can add urlgravatar or mpt_issuance_id.
+        let mut node = xrpl_json::ledger_entry(key, data).map_err(internal)?;
+        gravatar(&mut node);
+        rows.push(Value::Object(node));
     }
-    let (limit_f, limit_peer_f) = if view_lowest {
-        ("LowLimit", "HighLimit")
-    } else {
-        ("HighLimit", "LowLimit")
-    };
-    let (q_in, q_out) = if view_lowest {
-        ("LowQualityIn", "LowQualityOut")
-    } else {
-        ("HighQualityIn", "HighQualityOut")
-    };
-    let balance = required_amount(node, "Balance", key)?;
-    let balance = if view_lowest {
-        balance
-    } else {
-        negate(&balance)
-    };
-    let currency = node
-        .get("Balance")
-        .and_then(|v| v.get("currency"))
-        .cloned()
-        .unwrap_or(Value::Null);
-    let mut l = Map::new();
-    l.insert("account".into(), json!(peer_id));
-    l.insert("balance".into(), json!(balance));
-    l.insert("currency".into(), currency);
-    l.insert("limit".into(), json!(required_amount(node, limit_f, key)?));
-    l.insert(
-        "limit_peer".into(),
-        json!(required_amount(node, limit_peer_f, key)?),
-    );
-    l.insert("quality_in".into(), json!(u32_field(node, q_in)));
-    l.insert("quality_out".into(), json!(u32_field(node, q_out)));
-    let side = |lo: u64, hi: u64| if view_lowest { (lo, hi) } else { (hi, lo) };
-    for (name, peer_name, lo, hi) in [
-        ("no_ripple", "no_ripple_peer", LOW_NO_RIPPLE, HIGH_NO_RIPPLE),
-        ("authorized", "peer_authorized", LOW_AUTH, HIGH_AUTH),
-        ("freeze", "freeze_peer", LOW_FREEZE, HIGH_FREEZE),
-        (
-            "deep_freeze",
-            "deep_freeze_peer",
-            LOW_DEEP_FREEZE,
-            HIGH_DEEP_FREEZE,
-        ),
-    ] {
-        let (mine, theirs) = side(lo, hi);
-        if flags & mine != 0 {
-            l.insert(name.into(), json!(true));
-        }
-        if flags & theirs != 0 {
-            l.insert(peer_name.into(), json!(true));
-        }
-    }
-    Ok(Some(Value::Object(l)))
+    Ok(())
 }
 
-/// An offer in account_offers: Clio's `AccountOffersHandler::addOffer`.
 /// The answer of account_mptoken_issuances and account_mptokens.
 fn owned_answer(
     p: &Map<String, Value>,
@@ -1047,6 +932,7 @@ fn mptoken(key: &[u8; 32], node: &Map<String, Value>) -> Value {
     Value::Object(out)
 }
 
+/// An offer in account_offers, as in Clio.
 fn offer(key: &[u8; 32], node: &Map<String, Value>) -> Res<Value> {
     for f in ["TakerPays", "TakerGets", "BookDirectory"] {
         if !node.contains_key(f) {
@@ -1085,27 +971,36 @@ mod tests {
         assert_eq!(other.message, "Invalid marker.");
     }
 
-    /// A missing required field gives an error with the key, not a
-    /// line full of zeros.
     #[test]
-    fn missing_required_fields_are_corrupt_state() {
-        let me = [1u8; 20];
-        let amount = |issuer: &[u8; 20], v: &str| json!({"currency": "USD", "issuer": xrpl_json::account(issuer), "value": v});
-        let mut node = Map::new();
-        node.insert("Flags".into(), json!(0));
-        node.insert("LowLimit".into(), amount(&me, "10"));
-        node.insert("HighLimit".into(), amount(&[2; 20], "0"));
-        node.insert("Balance".into(), amount(&[0; 20], "5"));
+    fn directory_links_are_binary_and_require_complete_keys() {
+        let k = [7; 32];
+        let mut page = vec![0x31];
+        page.extend(0x101u64.to_be_bytes());
+        page.push(0x32);
+        page.extend(0x2345u64.to_be_bytes());
+        assert!(
+            dir_page_links(&k, &page)
+                .unwrap_err()
+                .message
+                .starts_with("corrupt_state")
+        );
+        page.extend([0x01, 0x13, 0]);
+        assert_eq!(dir_page_links(&k, &page).unwrap(), (&[][..], 0x101, 0x2345));
+        let len = page.len() - 1;
+        page[len] = 32;
+        page.extend(k);
+        let (keys, next, previous) = dir_page_links(&k, &page).unwrap();
+        assert_eq!(keys, &[k]);
+        assert_eq!((next, previous), (0x101, 0x2345));
+        assert_eq!(keys.as_ptr().cast::<u8>(), page[len + 1..].as_ptr());
+        page[len] = 31;
+        page.pop();
+        assert!(dir_page_links(&k, &page).is_err());
+    }
+
+    #[test]
+    fn an_offer_requires_taker_pays() {
         let k = [7u8; 32];
-        let got = line(&k, &node, &me, None, false).unwrap().unwrap();
-        assert_eq!(got["balance"], "5");
-        let mut broken = node.clone();
-        broken.remove("Balance");
-        let e = line(&k, &broken, &me, None, false).unwrap_err();
-        assert!(e.message.starts_with("corrupt_state"), "{}", e.message);
-        let mut broken = node;
-        broken.remove("HighLimit");
-        assert!(line(&k, &broken, &me, None, false).is_err());
         assert!(
             offer(&k, &Map::new())
                 .unwrap_err()

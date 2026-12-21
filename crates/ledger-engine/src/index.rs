@@ -37,10 +37,14 @@ pub struct TxEntry {
 
 /// Accounts affected by a transaction, and its TransactionIndex.
 pub fn affected_accounts(meta: &[u8]) -> Result<(u32, Vec<AccountId>), String> {
-    let fields = stobject::fields(meta).map_err(|e| format!("metadata: {e}"))?;
-    let index = stobject::find(&fields, TRANSACTION_INDEX)
-        .and_then(stobject::u32_of)
-        .ok_or("no TransactionIndex in metadata")?;
+    let mut index = None;
+    let fields_for = |node| {
+        if node == CREATED_NODE {
+            NEW_FIELDS
+        } else {
+            FINAL_FIELDS
+        }
+    };
     let mut out: Vec<AccountId> = Vec::new();
     let mut add = |a: &[u8]| {
         if let Ok(a) = <AccountId>::try_from(a)
@@ -49,23 +53,27 @@ pub fn affected_accounts(meta: &[u8]) -> Result<(u32, Vec<AccountId>), String> {
             out.push(a);
         }
     };
-    let nodes = fields
-        .iter()
-        .find(|f| f.id == AFFECTED_NODES)
-        .ok_or("no AffectedNodes in metadata")?;
-    for node in stobject::children(nodes).map_err(|e| e.to_string())? {
-        let want = if node.id == CREATED_NODE {
-            NEW_FIELDS
-        } else {
-            FINAL_FIELDS
-        };
-        let inner = stobject::children(&node).map_err(|e| e.to_string())?;
-        let Some(inner) = inner.iter().find(|f| f.id == want) else {
-            continue;
-        };
-        for f in stobject::children(inner).map_err(|e| e.to_string())? {
+    // The visitor reports a container after its children. As with a
+    // first-match search, ignore any second AffectedNodes array or
+    // duplicate FinalFields / NewFields in the same node.
+    let mut seen_nodes = false;
+    let mut seen_fields = false;
+    stobject::visit(meta, |path, f| match path {
+        [] if f.id == TRANSACTION_INDEX && index.is_none() => index = stobject::u32_of(f.value),
+        [] if f.id == AFFECTED_NODES => seen_nodes = true,
+        [AFFECTED_NODES] => seen_fields = false,
+        [AFFECTED_NODES, node] if f.id == fields_for(*node) => seen_fields = true,
+        [AFFECTED_NODES, node, fields]
+            if !seen_nodes && !seen_fields && *fields == fields_for(*node) =>
+        {
             issuer_or_account(&f, &mut add);
         }
+        _ => {}
+    })
+    .map_err(|e| format!("metadata: {e}"))?;
+    let index = index.ok_or("no TransactionIndex in metadata")?;
+    if !seen_nodes {
+        return Err("no AffectedNodes in metadata".into());
     }
     out.sort_unstable();
     out.dedup();
@@ -95,32 +103,33 @@ fn sender(tx: &[u8]) -> Option<AccountId> {
         .ok()
 }
 
+/// Index a transaction whose ID was computed from its original bytes.
+pub(crate) fn entry(pos: u32, id: [u8; 32], tx: &[u8], meta: &[u8]) -> TxEntry {
+    // Unrecognized metadata must not stop loading. Index by hash, under
+    // the sender at the storage position, and let crate::unknown report it.
+    let (index, accounts) = affected_accounts(meta).unwrap_or_else(|e| {
+        tracing::warn!(
+            "transaction {}: {e}; indexed under its sender only",
+            hex::encode_upper(id)
+        );
+        (pos, sender(tx).into_iter().collect())
+    });
+    TxEntry {
+        id,
+        pos,
+        index,
+        accounts,
+    }
+}
+
 /// Index entries for a ledger.
 pub fn entries(ledger: &Ledger) -> Result<Vec<TxEntry>, String> {
-    ledger
+    Ok(ledger
         .transactions
         .iter()
         .enumerate()
-        .map(|(pos, (tx, meta))| {
-            // Metadata this build cannot read (a field type from a newer
-            // xrpld) must not stop loading: the transaction is indexed by
-            // hash, under its sender, at its position in the ledger, and
-            // crate::unknown reports it.
-            let (index, accounts) = affected_accounts(meta).unwrap_or_else(|e| {
-                tracing::warn!(
-                    "transaction {}: {e}; indexed under its sender only",
-                    hex::encode_upper(tx_id(tx))
-                );
-                (pos as u32, sender(tx).into_iter().collect())
-            });
-            Ok(TxEntry {
-                id: tx_id(tx),
-                pos: pos as u32,
-                index,
-                accounts,
-            })
-        })
-        .collect()
+        .map(|(pos, (tx, meta))| entry(pos as u32, tx_id(tx), tx, meta))
+        .collect())
 }
 
 #[cfg(test)]
@@ -139,6 +148,27 @@ mod tests {
         v.extend(body);
         v.extend([0xE1, 0xE1]);
         v
+    }
+
+    #[test]
+    fn only_direct_fields_of_the_first_matching_container_count() {
+        let mut meta = vec![0x20, 0x1C, 0, 0, 0, 7, 0xF8, 0xE5, 0xE7];
+        meta.extend(account_field(1, 1));
+        meta.push(0xE2);
+        meta.extend(account_field(1, 2));
+        meta.extend([0xE1, 0xE1, 0xE7]);
+        meta.extend(account_field(1, 3));
+        meta.extend([0xE1, 0xE1]);
+        meta.extend(node(3, 8, &account_field(1, 4)));
+        meta.extend([0xF1, 0xF8]);
+        meta.extend(node(3, 8, &account_field(1, 5)));
+        meta.push(0xF1);
+        assert_eq!(
+            affected_accounts(&meta).unwrap(),
+            (7, vec![[1; 20], [4; 20]])
+        );
+        meta.pop();
+        assert!(affected_accounts(&meta).is_err());
     }
 
     #[test]

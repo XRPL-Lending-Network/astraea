@@ -15,6 +15,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
+use witness_core::stobject;
 
 use crate::xrpl_json::{self, number_text};
 
@@ -461,19 +462,58 @@ impl Tally {
 /// The `changes` array for a ledger's transactions (binary transaction and
 /// metadata). A transaction that does not parse is skipped, as in Clio.
 pub fn compute(transactions: &[(Vec<u8>, Vec<u8>)]) -> Vec<Value> {
-    let mut txs: Vec<([u8; 32], &[u8], &[u8])> = transactions
+    let pairs = transactions
         .iter()
-        .map(|(t, m)| (witness_core::shamap::tx_id(t), &t[..], &m[..]))
-        .collect();
+        .map(|(tx, meta)| (tx.as_slice(), meta.as_slice()));
+    let Ok(changes) = tally_pairs(pairs, || Ok::<_, std::convert::Infallible>(()));
+    changes
+}
+
+/// Only an Offer node can change a book. Discover those transactions
+/// before computing a hash or building the JSON used by the tally.
+fn touches_offer(meta: &[u8]) -> bool {
+    let mut offer = false;
+    let definitions = xrpl_json::definitions();
+    let parsed = stobject::visit(meta, |_, field| {
+        if field.id == stobject::fields::LEDGER_ENTRY_TYPE
+            && let [a, b] = *field.value
+        {
+            offer |= definitions.ledger_entry_type(u16::from_be_bytes([a, b])) == Some("Offer");
+        }
+    });
+    parsed.is_ok() && offer
+}
+
+pub(crate) fn from_pairs<'a>(
+    transactions: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+) -> crate::api::Res<Vec<Value>> {
+    tally_pairs(transactions, crate::limits::check_rpc)
+}
+
+fn tally_pairs<'a, E>(
+    transactions: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    check: impl Fn() -> Result<(), E>,
+) -> Result<Vec<Value>, E> {
+    let mut txs = Vec::new();
+    for (t, m) in transactions {
+        check()?;
+        if touches_offer(m) {
+            txs.push((witness_core::shamap::tx_id(t), t, m));
+        }
+    }
     txs.sort_by_key(|t| t.0);
     let mut tally = Tally::default();
     for (_, tx, meta) in txs {
-        let (Ok(tx), Ok(meta)) = (xrpl_json::transaction(tx), xrpl_json::metadata(meta)) else {
+        check()?;
+        let (Ok(Value::Object(tx)), Ok(meta)) = (
+            xrpl_json::object(xrpl_json::definitions(), tx),
+            xrpl_json::metadata(meta),
+        ) else {
             continue;
         };
         tally.transaction(&tx, &meta);
     }
-    tally.json()
+    Ok(tally.json())
 }
 
 #[cfg(test)]

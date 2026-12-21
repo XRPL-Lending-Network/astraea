@@ -38,6 +38,7 @@
 //! These rules are fixed: `DERIVED` names them. Changing them means a new
 //! marker, with this one still read.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
 use astraea_journal_codec::Row;
@@ -47,6 +48,8 @@ use witness_core::stobject::{self, Field, FieldId, types};
 type Res<T> = Result<T, String>;
 type Key = [u8; 32];
 type Patch = (Key, Vec<u8>);
+// Keep the original field slices. Only synthesized fields need storage.
+type Fields<'a> = Vec<(FieldId, Cow<'a, [u8]>)>;
 
 const NO_PATCH: u8 = 0xFF;
 const WHOLE: u8 = 0xFE;
@@ -127,106 +130,133 @@ fn bad<E: std::fmt::Display>(e: E) -> String {
 }
 
 /// An object after the last node that touched it in the ledger.
-struct Node {
-    fields: Vec<(FieldId, Vec<u8>)>,
+struct Node<'a> {
+    fields: Fields<'a>,
+    /// Last writer of a directory whose threading rule is still optional.
+    directory: Option<Key>,
     /// The first node of this object in the ledger created it.
     born: bool,
     deleted: bool,
 }
 
-impl Node {
-    /// The patch this node gives, if it gives one.
+impl Node<'_> {
+    fn has_patch(&self) -> bool {
+        !(self.deleted && self.born)
+    }
+    fn matches(&self, mut bytes: &[u8]) -> bool {
+        if !self.has_patch() {
+            return false;
+        }
+        for (_, raw) in &self.fields {
+            let Some(rest) = bytes.strip_prefix(raw.as_ref()) else {
+                return false;
+            };
+            bytes = rest;
+        }
+        bytes.is_empty()
+    }
     fn patch(&self) -> Option<Vec<u8>> {
-        if self.deleted && self.born {
+        if !self.has_patch() {
             return None;
         }
-        Some(self.fields.iter().flat_map(|(_, r)| r.clone()).collect())
+        let mut bytes = Vec::with_capacity(self.fields.iter().map(|(_, r)| r.len()).sum());
+        for (_, raw) in &self.fields {
+            bytes.extend_from_slice(raw);
+        }
+        Some(bytes)
     }
 }
 
+fn thread(fields: &mut Fields<'_>, tx: &Key, seq: u32) {
+    fields.retain(|(i, _)| *i != PREV_TXN_ID && *i != PREV_TXN_SEQ);
+    fields.push((PREV_TXN_ID, Cow::Owned([&[0x55][..], tx].concat())));
+    fields.push((
+        PREV_TXN_SEQ,
+        Cow::Owned([&[0x25][..], &seq.to_be_bytes()].concat()),
+    ));
+}
+
+fn thread_directories(nodes: &mut HashMap<Key, Node<'_>>, seq: u32) -> bool {
+    let mut changed = false;
+    for n in nodes.values_mut() {
+        if let Some(id) = n.directory.take() {
+            thread(&mut n.fields, &id, seq);
+            n.fields.sort_by_key(|(i, _)| order(i));
+            changed = true;
+        }
+    }
+    changed
+}
+
 /// The object a node leaves behind, as fields in canonical order.
-fn rebuild(
-    node: &Field<'_>,
-    inner: &[Field<'_>],
+fn rebuild<'a>(
+    node: &Field<'a>,
+    inner: &[Field<'a>],
     tx: &Key,
     seq: u32,
-    threaded_directories: bool,
     new_object: Option<&Key>,
-) -> Res<Vec<(FieldId, Vec<u8>)>> {
+) -> Res<(Fields<'a>, Option<Key>)> {
     let created = node.id == CREATED;
     let body = if created { NEW } else { FINAL };
-    let mut out: Vec<(FieldId, Vec<u8>)> = Vec::with_capacity(16);
+    let mut out: Fields<'a> = Vec::with_capacity(16);
     let mut threaded = false;
     let mut entry_type = 0;
     for f in inner {
         if f.id == ENTRY_TYPE {
             let [a, b] = <[u8; 2]>::try_from(f.value).map_err(bad)?;
             entry_type = u16::from_be_bytes([a, b]);
-            out.push((f.id, f.raw.to_vec()));
+            out.push((f.id, Cow::Borrowed(f.raw)));
         } else if f.id == PREV_TXN_ID {
             threaded = true;
         } else if f.id == body {
             for g in stobject::children(f).map_err(bad)? {
                 threaded |= g.id == PREV_TXN_ID;
-                out.push((g.id, g.raw.to_vec()));
+                out.push((g.id, Cow::Borrowed(g.raw)));
             }
         }
     }
     let directory = entry_type == DIRECTORY;
-    if threaded || (directory && threaded_directories) || (created && !directory) {
-        out.retain(|(i, _)| *i != PREV_TXN_ID && *i != PREV_TXN_SEQ);
-        let mut id = vec![0x55];
-        id.extend_from_slice(tx);
-        out.push((PREV_TXN_ID, id));
-        let mut at = vec![0x25];
-        at.extend_from_slice(&seq.to_be_bytes());
-        out.push((PREV_TXN_SEQ, at));
+    if threaded || (created && !directory) {
+        thread(&mut out, tx, seq);
     }
     if created {
-        let has = |out: &[(FieldId, Vec<u8>)], id| out.iter().any(|(i, _)| *i == id);
+        let has = |out: &Fields<'_>, id| out.iter().any(|(i, _)| *i == id);
         let book = directory && (has(&out, EXCHANGE_RATE) || BOOK.iter().any(|b| has(&out, *b)));
         let extra: &[FieldId] = if book { &BOOK } else { defaults(entry_type) };
         for id in std::iter::once(&FLAGS).chain(extra) {
             if !has(&out, *id) {
-                out.push((*id, zero(*id)));
+                out.push((*id, Cow::Owned(zero(*id))));
             }
         }
         if directory && let Some(k) = new_object {
             // VECTOR256 field 1: header, length 32, the key.
             let mut indexes = vec![0x01, 0x13, 0x20];
             indexes.extend_from_slice(k);
-            out.push((INDEXES, indexes));
+            out.push((INDEXES, Cow::Owned(indexes)));
         }
     }
     out.sort_by_key(|(i, _)| order(i));
-    Ok(out)
+    Ok((out, (directory && !threaded).then_some(*tx)))
 }
 
 /// What the metadata of a ledger's transactions gives, by object.
-fn derive(
-    txs: &[(Vec<u8>, Vec<u8>)],
-    seq: u32,
-    threaded_directories: bool,
-) -> Res<HashMap<Key, Node>> {
+fn derive(txs: &[(Vec<u8>, Vec<u8>)], seq: u32) -> Res<HashMap<Key, Node<'_>>> {
     let mut by_index = Vec::with_capacity(txs.len());
     for (i, (_, meta)) in txs.iter().enumerate() {
         let fs = stobject::fields(meta).map_err(bad)?;
         let index = stobject::find(&fs, TX_INDEX)
             .and_then(stobject::u32_of)
             .ok_or_else(|| bad("no TransactionIndex"))?;
-        by_index.push((index, i));
+        if let Some(nodes) = fs.into_iter().find(|f| f.id == AFFECTED) {
+            by_index.push((index, i, nodes));
+        }
     }
-    by_index.sort_unstable();
+    by_index.sort_unstable_by_key(|&(index, i, _)| (index, i));
     let mut out: HashMap<Key, Node> = HashMap::with_capacity(txs.len() * 4);
-    for (_, i) in by_index {
-        let (tx, meta) = &txs[i];
-        let id = tx_id(tx);
-        let fs = stobject::fields(meta).map_err(bad)?;
-        let Some(nodes) = fs.iter().find(|f| f.id == AFFECTED) else {
-            continue;
-        };
+    for (_, i, nodes) in by_index {
+        let id = tx_id(&txs[i].0);
         let mut parsed = Vec::new();
-        for node in stobject::children(nodes).map_err(bad)? {
+        for node in stobject::children(&nodes).map_err(bad)? {
             let inner = stobject::children(&node).map_err(bad)?;
             let key = stobject::find(&inner, LEDGER_INDEX)
                 .and_then(|v| Key::try_from(v).ok())
@@ -244,23 +274,17 @@ fn derive(
         };
         for (node, inner, key) in parsed {
             let deleted = node.id == DELETED;
-            let fields = if deleted {
-                Vec::new()
+            let (fields, directory) = if deleted {
+                (Vec::new(), None)
             } else {
-                rebuild(
-                    &node,
-                    &inner,
-                    &id,
-                    seq,
-                    threaded_directories,
-                    new_object.as_ref(),
-                )?
+                rebuild(&node, &inner, &id, seq, new_object.as_ref())?
             };
             let born = out.get(&key).map_or(node.id == CREATED, |n| n.born);
             out.insert(
                 key,
                 Node {
                     fields,
+                    directory,
                     born,
                     deleted,
                 },
@@ -272,8 +296,8 @@ fn derive(
 
 /// A patch's data over the node's fields: the entry for this key, or none
 /// if the node gives the patch exactly.
-fn entry(node: &Node, data: &[u8]) -> Option<Vec<u8>> {
-    if node.patch().as_deref() == Some(data) {
+fn entry(node: &Node<'_>, data: &[u8]) -> Option<Vec<u8>> {
+    if node.matches(data) {
         return None;
     }
     if data.is_empty() {
@@ -302,12 +326,28 @@ fn entry(node: &Node, data: &[u8]) -> Option<Vec<u8>> {
     })
 }
 
-fn kept(row: &Row, threaded_directories: bool) -> Res<Vec<Patch>> {
-    let nodes = derive(&row.txs, row.seq, threaded_directories)?;
-    let mut out = Vec::new();
-    for (key, data) in &row.patches {
+/// The reader owns codec patches. The writer already has the exact same
+/// keys and bytes in the ledger's changes. Borrow either input in place.
+trait Source {
+    fn parts(&self) -> (&Key, &[u8]);
+}
+impl Source for Patch {
+    fn parts(&self) -> (&Key, &[u8]) {
+        (&self.0, &self.1)
+    }
+}
+impl Source for crate::ledger::StateChange {
+    fn parts(&self) -> (&Key, &[u8]) {
+        (&self.key, &self.data)
+    }
+}
+
+fn kept(patches: &[impl Source], nodes: &HashMap<Key, Node<'_>>, threaded: bool) -> Vec<Patch> {
+    let mut out = vec![(MARKER_KEY, vec![DERIVED, u8::from(threaded)])];
+    for patch in patches {
+        let (key, data) = patch.parts();
         match nodes.get(key) {
-            None => out.push((*key, data.clone())),
+            None => out.push((*key, data.to_vec())),
             Some(n) => {
                 if let Some(e) = entry(n, data) {
                     out.push((*key, e));
@@ -315,43 +355,56 @@ fn kept(row: &Row, threaded_directories: bool) -> Res<Vec<Patch>> {
             }
         }
     }
-    let mut named: Vec<&Key> = nodes
-        .iter()
-        .filter(|(_, n)| n.patch().is_some())
-        .map(|(k, _)| k)
-        .collect();
-    named.retain(|k| row.patches.binary_search_by(|(p, _)| p.cmp(k)).is_err());
-    out.extend(named.into_iter().map(|k| (*k, vec![NO_PATCH])));
-    out.sort_by_key(|(k, _)| *k);
-    Ok(out)
-}
-
-/// The entries to store for a row. Always restored exactly by `restore`.
-pub fn compact(row: &Row) -> Vec<Patch> {
-    let attempt = |threaded| {
-        let mut out = vec![(MARKER_KEY, vec![DERIVED, u8::from(threaded)])];
-        out.extend(kept(row, threaded).ok()?);
-        restore(&row.txs, row.seq, &out)
-            .is_ok_and(|r| r == row.patches)
-            .then_some(out)
-    };
-    let cost = |k: &[Patch]| k.iter().map(|(_, v)| 32 + v.len()).sum::<usize>();
-    match (attempt(false), attempt(true)) {
-        (Some(a), Some(b)) => {
-            if cost(&b) < cost(&a) {
-                b
-            } else {
-                a
-            }
-        }
-        (Some(k), None) | (None, Some(k)) => k,
-        (None, None) => {
-            let mut out = Vec::with_capacity(row.patches.len() + 1);
-            out.push((MARKER_KEY, vec![AS_IS]));
-            out.extend(row.patches.iter().cloned());
-            out
+    for (key, node) in nodes {
+        if node.has_patch() && patches.binary_search_by_key(key, |v| *v.parts().0).is_err() {
+            out.push((*key, vec![NO_PATCH]));
         }
     }
+    out[1..].sort_unstable_by_key(|(k, _)| *k);
+    out
+}
+
+/// The entries to store for a row. Try the cheaper representation first,
+/// retaining the original tie break. Always check it through the independent
+/// reader, including the marker and the directory rule, before accepting it.
+pub fn compact(row: &Row) -> Vec<Patch> {
+    compact_from(row.seq, &row.txs, &row.patches)
+}
+
+pub(crate) fn compact_ledger(seq: u32, ledger: &crate::ledger::Ledger) -> Vec<Patch> {
+    compact_from(seq, &ledger.transactions, &ledger.changes)
+}
+
+fn compact_from(seq: u32, txs: &[(Vec<u8>, Vec<u8>)], patches: &[impl Source]) -> Vec<Patch> {
+    if patches.windows(2).all(|w| w[0].parts().0 < w[1].parts().0)
+        && let Ok(mut nodes) = derive(txs, seq)
+    {
+        let mut first = kept(patches, &nodes, false);
+        let mut other = thread_directories(&mut nodes, seq).then(|| kept(patches, &nodes, true));
+        drop(nodes);
+        let cost = |k: &[Patch]| k.iter().map(|(_, v)| 32 + v.len()).sum::<usize>();
+        if let Some(second) = &mut other
+            && cost(second) < cost(&first)
+        {
+            std::mem::swap(&mut first, second);
+        }
+        for stored in std::iter::once(first).chain(other) {
+            if restore(txs, seq, &stored).is_ok_and(|r| {
+                r.iter()
+                    .map(Source::parts)
+                    .eq(patches.iter().map(Source::parts))
+            }) {
+                return stored;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(patches.len() + 1);
+    out.push((MARKER_KEY, vec![AS_IS]));
+    out.extend(patches.iter().map(|patch| {
+        let (k, v) = patch.parts();
+        (*k, v.to_vec())
+    }));
+    out
 }
 
 /// The patches of a ledger from its transactions and stored entries.
@@ -368,7 +421,10 @@ pub fn restore(txs: &[(Vec<u8>, Vec<u8>)], seq: u32, stored: &[Patch]) -> Res<Ve
         // Written before this format: every patch is here.
         _ => return Ok(stored.to_vec()),
     };
-    let nodes = derive(txs, seq, threaded_directories)?;
+    let mut nodes = derive(txs, seq)?;
+    if threaded_directories {
+        thread_directories(&mut nodes, seq);
+    }
     let mut out: BTreeMap<Key, Vec<u8>> = nodes
         .iter()
         .filter_map(|(k, n)| n.patch().map(|p| (*k, p)))

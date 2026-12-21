@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+- Pages that span more segments than the open-file limit read available segments first. Under block cache pressure, single transaction reads can decode a prefix of a checked JC06 part. Small checked samples can survive eviction within the existing reserve.
+- Ordinary local RPC requests reuse reader threads. Each listener group releases idle readers after ten seconds. Rendered rows now use a smaller cache and limit replacements during scans.
+
+- Sealed JC06 reads fetch the shared section and the requested parts. Header lookups can read the header column directly and reuse checked headers under memory pressure. Complete transaction ID lists can also survive eviction within the same reserve. The in-memory decoder packs common instructions into four bytes and keeps four explicit change kinds per byte. Repeated point reads can reuse decoded transaction bytes within the block budget.
+- Cold index builds use one private block at a time. They check transaction fingerprints, ordinals, ledger boundaries, account postings and paging offsets before publication. The formats are unchanged.
+- Cold history can reuse helper threads, small windows of immutable transaction indexes and a bounded set of verified positions. Long account lists use sparse checkpoints and bounded reads for paging. Every transaction lookup by hash still checks the full ID against the selected bytes.
+- Cold segment creation borrows the source ledger bodies and reuses parsed metadata and compression buffers. It compares the staged archive with the input while sealing it. Existing archives and indexes need no conversion.
+- Repeated network requests for transaction details, account history and expanded ledgers can reuse checked rows and complete sets of decoded inputs within a bounded memory budget. Confirmation, pagination, filters and per-request limits still apply.
+- Faster transaction lookups by hash and CTID. Hot reads share checked transaction frames and can reuse sorted IDs and metadata positions. Cold reads decode the candidate transaction when the index gives its position. CTID searches check the request deadline.
+- Large account queries read directory keys and trust lines directly from the stored bytes. State and cold history share a limit on helper threads. `ledger_data` scans adjacent keys and skips long version chains.
+- `account_tx`, expanded `ledger` and `book_changes` spend less time building intermediate JSON. WebSocket sessions share the bytes of each notification. `account_info` and `feature` reuse protocol definitions while reading activation flags at the requested ledger.
+- Fully prepared archive blocks release compressed input and compiler tables. Part compilation uses compact document offsets and stores short key arguments inline.
+- Hot history buffers compressed transaction frames while a group fills. Account indexing and checks for unknown fields walk nested metadata in one pass each. Existing history files and indexes remain readable without a conversion.
+
 ## 0.7.1
 
 - `gateway_balances`, `account_currencies` and `noripple_check` of a large issuer are about three times faster. The RLUSD issuer's owner directory holds about 105,000 entries on 3,300 pages; its `gateway_balances` took 1.15 s on the server itself and takes 0.28 to 0.41 s now. Compared on the same ledger with Clio 2.9 at s2.ripple.com, with one network round trip (TCP connect, 131 ms) taken off Clio's times, Clio answered the three methods in 0.50 to 0.72 s, and every answer was the same.

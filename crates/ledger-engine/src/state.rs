@@ -151,7 +151,7 @@ fn mptoken_holder(data: &[u8]) -> Option<Holder> {
     Some((id, acc))
 }
 
-/// Threads `get_many` reads a large set on: half the cores, from 6 to 16.
+/// Per-call ceiling on readers of a large set. The process also caps helpers.
 fn reader_threads() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
@@ -1750,6 +1750,7 @@ impl StateStore {
         // that once, not for each key.
         let live = self.base()?.is_some_and(|b| at >= b);
         let get = |k: &[u8; 32]| -> Result<Option<Vec<u8>>, String> {
+            crate::limits::check()?;
             if live {
                 Ok(self
                     .latest(k, at)?
@@ -1758,41 +1759,42 @@ impl StateStore {
                 self.get(k, at)
             }
         };
-        if keys.len() <= PER_THREAD {
-            return keys
-                .iter()
-                .map(|k| {
-                    crate::limits::check()?;
-                    get(k)
-                })
-                .collect();
+        if !live && !crate::limits::old_state_allowed() {
+            return keys.iter().map(get).collect();
         }
-        let chunk = keys.len().div_ceil(reader_threads()).max(PER_THREAD);
-        // The readers work for the request: they keep to its deadline.
-        let deadline = crate::limits::current();
-        let get = &get;
-        let read = move |c: &[[u8; 32]]| {
-            let _d = crate::limits::start_at(deadline);
-            c.iter()
-                .map(|k| {
-                    crate::limits::check()?;
-                    get(k)
-                })
-                .collect::<Vec<_>>()
+        let threads = keys.len().div_ceil(PER_THREAD).min(reader_threads());
+        let Some(helpers) = crate::limits::read_helpers(threads.saturating_sub(1)) else {
+            return keys.iter().map(get).collect();
         };
-        std::thread::scope(|s| {
-            let parts: Vec<_> = keys
-                .chunks(chunk)
-                .map(|c| s.spawn(move || read(c)))
-                .collect();
-            let mut out = Vec::with_capacity(keys.len());
-            for p in parts {
-                for r in p.join().map_err(|_| "reader thread panicked".to_string())? {
-                    out.push(r?);
-                }
+        // Each thread writes into its own slice, without an intermediate
+        // vector of results. Only helpers need to install the deadline.
+        let chunk = keys.len().div_ceil(helpers.num_permits() + 1);
+        let deadline = crate::limits::current();
+        let read = |part: &[[u8; 32]], dest: &mut [Option<Vec<u8>>]| -> Result<(), String> {
+            for (key, slot) in part.iter().zip(dest) {
+                *slot = get(key)?;
             }
-            Ok(out)
-        })
+            Ok(())
+        };
+        let mut out = vec![None; keys.len()];
+        std::thread::scope(|scope| {
+            let (first, rest) = keys.split_at(chunk);
+            let (own, others) = out.split_at_mut(chunk);
+            let mut jobs = Vec::with_capacity(helpers.num_permits());
+            for (part, dest) in rest.chunks(chunk).zip(others.chunks_mut(chunk)) {
+                jobs.push(scope.spawn(move || {
+                    let _d = crate::limits::start_at(deadline);
+                    read(part, dest)
+                }));
+            }
+            let result = read(first, own);
+            for job in jobs {
+                job.join()
+                    .map_err(|_| "reader thread panicked".to_string())??;
+            }
+            result
+        })?;
+        Ok(out)
     }
 
     /// All objects as of ledger `at`, in ascending key order.
@@ -1803,58 +1805,67 @@ impl StateStore {
         self.objects_after(at, None)
     }
 
-    /// Like `objects_after`, but for `ledger_data` pages: it jumps from key to key
-    /// and finds the version at `at` with a seek. The cost of a page depends on its
-    /// size, not on how many versions the keys along the way have piled up
-    /// (LedgerHashes and busy accounts change almost every ledger).
+    /// For ledger_data, scan adjacent objects together. After a few
+    /// versions of one key, seek to the requested version and resume at
+    /// the next key. A busy account cannot make a page scan its history.
     pub fn objects_page(
         &self,
         at: u32,
         after: Option<&[u8; 32]>,
-    ) -> impl Iterator<Item = Result<([u8; 32], Vec<u8>), String>> + '_ {
+    ) -> impl Iterator<Item = Result<KeyedObject, String>> + '_ {
         use std::ops::Bound;
-        let mut from = match after {
-            Some(k) => Bound::Excluded(version_key(k, u32::MAX).to_vec()),
-            None => Bound::Unbounded,
+        const SCAN_VERSIONS: usize = 4;
+        let scan = move |after: Option<&[u8; 32]>| {
+            let start = after.map_or(Bound::Unbounded, |key| {
+                Bound::Excluded(version_key(key, u32::MAX).to_vec())
+            });
+            self.objects
+                .range::<Vec<u8>, _>((start, Bound::Unbounded))
+                .map(|g| g.into_inner().map_err(err))
+                .peekable()
+        };
+        let mut it = scan(after);
+        let live = self.base().is_ok_and(|base| base.is_some_and(|b| at >= b));
+        let mut next = move || -> Result<Option<KeyedObject>, String> {
+            loop {
+                crate::limits::check()?;
+                let Some((k, v)) = it.next().transpose()? else {
+                    return Ok(None);
+                };
+                let key: [u8; 32] = k[..32].try_into().map_err(|_| "bad version key")?;
+                let seq = u32::from_be_bytes([k[32], k[33], k[34], k[35]]);
+                let mut value = (seq <= at).then_some(v);
+                let mut seen = 1;
+                while live && seen < SCAN_VERSIONS {
+                    let Some(Ok((k, v))) =
+                        it.next_if(|row| row.as_ref().is_ok_and(|(k, _)| k[..32] == key))
+                    else {
+                        break;
+                    };
+                    seen += 1;
+                    let seq = u32::from_be_bytes([k[32], k[33], k[34], k[35]]);
+                    if seq <= at {
+                        value = Some(v);
+                    }
+                }
+                if !live || seen == SCAN_VERSIONS {
+                    it = scan(Some(&key));
+                    if let Some(data) = self.get(&key, at)? {
+                        return Ok(Some((key, data)));
+                    }
+                } else if let Some(data) = value.filter(|v| !v.is_empty()) {
+                    return Ok(Some((key, data.to_vec())));
+                }
+            }
         };
         let mut done = false;
         std::iter::from_fn(move || {
-            while !done {
-                let next = self
-                    .objects
-                    .range::<Vec<u8>, _>((from.clone(), Bound::Unbounded))
-                    .next();
-                let k = match next.map(|g| g.key()) {
-                    None => {
-                        done = true;
-                        return None;
-                    }
-                    Some(Err(e)) => {
-                        done = true;
-                        return Some(Err(err(e)));
-                    }
-                    Some(Ok(k)) => k,
-                };
-                let mut key = [0u8; 32];
-                key.copy_from_slice(&k[..32]);
-                from = Bound::Excluded(version_key(&key, u32::MAX).to_vec());
-                match self.get(&key, at) {
-                    Ok(Some(d)) => return Some(Ok((key, d))),
-                    // A key deleted by `at`: a run of them is work too, so the
-                    // request's deadline is checked here.
-                    Ok(None) => {
-                        if let Err(e) = crate::limits::check() {
-                            done = true;
-                            return Some(Err(e));
-                        }
-                    }
-                    Err(e) => {
-                        done = true;
-                        return Some(Err(e));
-                    }
-                }
+            if done {
+                return None;
             }
-            None
+            let row = next().transpose();
+            done = !matches!(row, Some(Ok(_)));
+            row
         })
     }
 
@@ -2061,6 +2072,49 @@ mod tests {
             assert_eq!(holders(&s, 101, Some([0x10; 20]), 10), vec![(0x20, 5)]);
             assert_eq!(holders(&s, 102, None, 10), vec![(0x10, 4)]);
         }
+    }
+
+    #[test]
+    fn pages_agree_with_full_scans_across_version_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = StateStore::open(dir.path()).unwrap();
+        s.load_snapshot(100, &[0; 118], (1..=12).map(|k| Ok(([k; 32], vec![k]))))
+            .unwrap();
+        for n in 1..=12u8 {
+            let mut changes = Vec::new();
+            for k in n..=12 {
+                changes.push(if k == n && k % 2 == 0 {
+                    ch(k, Change::Deleted, b"")
+                } else {
+                    ch(k, Change::Modified, &[k, n])
+                });
+            }
+            changes.push(ch(20 + n, Change::Created, &[n]));
+            s.apply(100 + u32::from(n), &[n; 118], &changes).unwrap();
+        }
+        for at in 100..=112 {
+            for after in [
+                None,
+                Some([1; 32]),
+                Some([4; 32]),
+                Some([11; 32]),
+                Some([32; 32]),
+            ] {
+                let page = s
+                    .objects_page(at, after.as_ref())
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                let scan = s
+                    .objects_after(at, after.as_ref())
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(page, scan, "ledger {at} after {after:?}");
+            }
+        }
+        let _deadline = crate::limits::start(std::time::Duration::ZERO);
+        let mut page = s.objects_page(112, None);
+        assert_eq!(page.next().unwrap().unwrap_err(), crate::limits::EXCEEDED);
+        assert_eq!(page.next(), None);
     }
 
     #[test]

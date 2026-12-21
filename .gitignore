@@ -5,6 +5,8 @@
 .idea/
 .vscode/
 *.swp
+__pycache__/
+*.py[cod]
 .env
 .env.*
 # Local data from running the tools

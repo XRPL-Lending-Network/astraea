@@ -123,15 +123,11 @@ fn stats_json(s: &(Amt, Number, usize)) -> Value {
 impl Engine {
     /// The meta of a transaction, wherever it is, as JSON.
     fn meta_of(&self, id: &[u8; 32]) -> Res<Option<Map<String, Value>>> {
-        let at = match self.state.tx_location(id).map_err(internal)? {
-            Some(at) => Some(at),
-            None => self.cold_tx(id)?,
-        };
-        let Some((seq, pos)) = at else {
+        let Some(at) = self.locate_tx(id)? else {
             return Ok(None);
         };
-        let l = self.ledger(seq)?;
-        let Some((_, meta)) = l.transactions.get(pos as usize) else {
+        let (l, pos) = at.read(self)?;
+        let Some((_, meta)) = l.get(pos) else {
             return Ok(None);
         };
         match xrpl_json::object(xrpl_json::definitions(), meta).map_err(internal)? {

@@ -280,6 +280,63 @@ fn answer(e: &Engine, method: &str, p: &Map<String, Value>) -> Value {
 }
 
 #[test]
+fn state_pages_follow_snapshot_keys_and_keep_filtered_markers() {
+    use ledger_engine::rawjson;
+
+    let f = fixture();
+    let dir = tempfile::tempdir().unwrap();
+    let e = server_b(dir.path(), &f, 1075);
+    let (_, _, states) = history(&f);
+    let read = |method: &str, p: &Map<String, Value>| {
+        let plain = e.handle(method, p).unwrap();
+        let text = rawjson::with(|| e.handle(method, p)).unwrap();
+        assert_eq!(
+            rawjson::to_string(&Value::Object(text)),
+            serde_json::to_string(&plain).unwrap()
+        );
+        plain
+    };
+    for at in [1001, 1045, 1075] {
+        for (method, p) in requests(&f, at) {
+            if matches!(method, "account_lines" | "account_objects") {
+                read(method, &p);
+            }
+        }
+        for binary in [false, true] {
+            let mut p = params(json!({"ledger_index":at,"binary":binary,"limit":2}));
+            let mut got = Vec::new();
+            let expected = &states[&at];
+            loop {
+                let page = read("ledger_data", &p);
+                let rows = page["state"].as_array().unwrap();
+                let mut filter = p.clone();
+                filter.insert("type".into(), json!("offer"));
+                let empty = read("ledger_data", &filter);
+                assert_eq!(empty["state"], json!([]));
+                assert_eq!(empty.get("marker"), page.get("marker"));
+                for row in rows {
+                    let key: Hash = hex::decode(row["index"].as_str().unwrap())
+                        .unwrap()
+                        .try_into()
+                        .unwrap();
+                    if binary {
+                        assert_eq!(row["data"], hex::encode_upper(&expected[&key]));
+                    }
+                    got.push(key);
+                }
+                assert!(got.len() <= expected.len());
+                let Some(marker) = page.get("marker") else {
+                    break;
+                };
+                assert_eq!(marker, &rows.last().unwrap()["index"]);
+                p.insert("marker".into(), marker.clone());
+            }
+            assert_eq!(got, expected.keys().copied().collect::<Vec<_>>());
+        }
+    }
+}
+
+#[test]
 fn four_methods_match_direct_state() {
     let f = fixture();
     let a_dir = tempfile::tempdir().unwrap();

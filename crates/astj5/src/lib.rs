@@ -5,11 +5,11 @@ pub mod fast;
 mod joint;
 /// Pool of prepared blocks.
 pub mod pool;
-use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
+use std::collections::HashMap;
 use witness_core::{ledger::LedgerHeader, sha512_half, shamap, stobject};
 type Res<T> = Result<T, String>;
 const MAX: usize = 256 << 20;
+const HEADER_COLUMN: u32 = 0xffff_0002;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Row {
     pub seq: u32,
@@ -17,6 +17,29 @@ pub struct Row {
     pub txs: Vec<(Vec<u8>, Vec<u8>)>,
     pub patches: Vec<([u8; 32], Vec<u8>)>,
 }
+/// Non-owning row used while writing and checking a segment. The caller
+/// can keep the ledger bodies and supply only the residual state patches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowView<'a> {
+    pub seq: u32,
+    pub header: &'a [u8],
+    pub txs: &'a [(Vec<u8>, Vec<u8>)],
+    pub patches: &'a [([u8; 32], Vec<u8>)],
+}
+impl Row {
+    fn view(&self) -> RowView<'_> {
+        RowView {
+            seq: self.seq,
+            header: &self.header,
+            txs: &self.txs,
+            patches: &self.patches,
+        }
+    }
+}
+fn views(rows: &[Row]) -> Vec<RowView<'_>> {
+    rows.iter().map(Row::view).collect()
+}
+
 /// Digest of checked block bytes in a seal (`pool`): the directory hash and
 /// the stored bytes.
 pub(crate) fn seal_digest(hash: &[u8; 32], bytes: &[u8]) -> [u8; 32] {
@@ -57,12 +80,20 @@ impl<'a> Read<'a> {
         self.p = end;
         Ok(x)
     }
+    #[inline]
     fn byte(&mut self) -> Res<u8> {
-        Ok(self.take(1)?[0])
+        let v = *self.b.get(self.p).ok_or("truncated")?;
+        self.p += 1;
+        Ok(v)
     }
+    #[inline]
     fn var(&mut self) -> Res<u64> {
-        let mut n = 0;
-        for shift in (0..64).step_by(7) {
+        let first = self.byte()?;
+        if first < 128 {
+            return Ok(u64::from(first));
+        }
+        let mut n = u64::from(first & 127);
+        for shift in (7..64).step_by(7) {
             let x = self.byte()?;
             if shift == 63 && x > 1 {
                 return Err("varint overflow".into());
@@ -154,49 +185,77 @@ pub fn load_rows(bytes: &[u8]) -> Res<Vec<Row>> {
     r.end()?;
     Ok(rows)
 }
-pub fn rows_bytes(rows: &[Row]) -> Vec<u8> {
-    fn bb(o: &mut Vec<u8>, b: &[u8]) {
-        o.extend((b.len() as u32).to_le_bytes());
-        o.extend(b)
+/// The exact length-prefixed row used by the archive identity. Stream the
+/// same framing into a destination buffer or the block hash.
+fn write_row(row: RowView<'_>, mut write: impl FnMut(&[u8])) {
+    fn field(write: &mut impl FnMut(&[u8]), bytes: &[u8]) {
+        write(&(bytes.len() as u32).to_le_bytes());
+        write(bytes);
     }
-    let mut out = (rows.len() as u32).to_le_bytes().to_vec();
-    for r in rows {
-        let mut b = r.seq.to_le_bytes().to_vec();
-        bb(&mut b, &r.header);
-        b.extend((r.txs.len() as u32).to_le_bytes());
-        for (t, m) in &r.txs {
-            bb(&mut b, t);
-            bb(&mut b, m)
-        }
-        b.extend((r.patches.len() as u32).to_le_bytes());
-        for (k, v) in &r.patches {
-            b.extend(k);
-            bb(&mut b, v)
-        }
-        bb(&mut out, &b)
+    write(&((row.size() - 4) as u32).to_le_bytes());
+    write(&row.seq.to_le_bytes());
+    field(&mut write, row.header);
+    write(&(row.txs.len() as u32).to_le_bytes());
+    for (tx, meta) in row.txs {
+        field(&mut write, tx);
+        field(&mut write, meta);
+    }
+    write(&(row.patches.len() as u32).to_le_bytes());
+    for (key, value) in row.patches {
+        write(key);
+        field(&mut write, value);
+    }
+}
+pub fn rows_bytes(rows: &[Row]) -> Vec<u8> {
+    framed(rows.iter().map(Row::view))
+}
+
+fn framed<'a>(rows: impl ExactSizeIterator<Item = RowView<'a>> + Clone) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + rows.clone().map(|row| row.size()).sum::<usize>());
+    out.extend((rows.len() as u32).to_le_bytes());
+    for row in rows {
+        write_row(row, |bytes| out.extend_from_slice(bytes));
     }
     out
 }
+fn rows_hash<'a>(rows: impl ExactSizeIterator<Item = RowView<'a>>) -> [u8; 32] {
+    use sha2::{Digest, Sha512};
+    let mut hash = Sha512::new();
+    hash.update((rows.len() as u32).to_le_bytes());
+    for row in rows {
+        write_row(row, |bytes| hash.update(bytes));
+    }
+    let mut out = [0; 32];
+    out.copy_from_slice(&hash.finalize()[..32]);
+    out
+}
+fn verified_header(r: RowView<'_>) -> Res<LedgerHeader> {
+    let h = LedgerHeader::parse(r.header).map_err(er)?;
+    if h.sequence != r.seq {
+        return Err("sequence mismatch".into());
+    }
+    let leaves: Vec<_> = r
+        .txs
+        .iter()
+        .map(|(t, m)| {
+            let id = shamap::tx_id(t);
+            (id, shamap::tx_leaf_hash(t, m, &id))
+        })
+        .collect();
+    if shamap::has_duplicates(&leaves) || shamap::root(&leaves) != h.transaction_hash {
+        return Err(format!("tx root {}", r.seq));
+    }
+    Ok(h)
+}
 pub fn verify(rows: &[Row]) -> Res<()> {
+    verify_views(rows.iter().map(Row::view))
+}
+fn verify_views<'a>(rows: impl Iterator<Item = RowView<'a>>) -> Res<()> {
     let mut prev: Option<LedgerHeader> = None;
     for r in rows {
-        let h = LedgerHeader::parse(&r.header).map_err(er)?;
-        if h.sequence != r.seq {
-            return Err("sequence mismatch".into());
-        }
-        let leaves: Vec<_> = r
-            .txs
-            .iter()
-            .map(|(t, m)| {
-                let id = shamap::tx_id(t);
-                (id, shamap::tx_leaf_hash(t, m, &id))
-            })
-            .collect();
-        if shamap::has_duplicates(&leaves) || shamap::root(&leaves) != h.transaction_hash {
-            return Err(format!("tx root {}", r.seq));
-        }
+        let h = verified_header(r)?;
         if let Some(p) = prev
-            && (h.parent_hash != p.hash() || h.sequence != p.sequence + 1)
+            && (h.parent_hash != p.hash() || Some(h.sequence) != p.sequence.checked_add(1))
         {
             return Err("chain gap".into());
         }
@@ -206,118 +265,127 @@ pub fn verify(rows: &[Row]) -> Res<()> {
 }
 
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-enum Spec {
-    Lit(Rc<[u8]>),
+enum Spec<'a> {
+    Lit(&'a [u8]),
     Slot(u32),
     Cached(u32),
     Child,
 }
+/// One record per distinct dictionary candidate. The encoder borrows
+/// literals, shape prefixes and context keys from the input rows.
+struct Usage {
+    count: usize,
+    first: usize,
+    last: usize,
+    in_tx: bool,
+}
+/// A context delta is recorded only when the value differs from its
+/// predecessor. A zero difference uses a repeat token. Its width follows
+/// from the value itself. Omit all trailing empty slots, including the
+/// entire side vector for columns that have no deltas.
+type Delta = Option<std::num::NonZeroU64>;
 #[derive(Default)]
-struct Build {
-    templates: Vec<Vec<Spec>>,
-    template_ids: HashMap<Vec<Spec>, usize>,
+struct ColumnValues<'a> {
+    values: Vec<Option<&'a [u8]>>,
+    deltas: Vec<Delta>,
+}
+impl<'a> ColumnValues<'a> {
+    fn push(&mut self, value: Option<&'a [u8]>, delta: Delta) {
+        if delta.is_some() {
+            self.deltas.resize(self.values.len(), None);
+            self.deltas.push(delta);
+        }
+        self.values.push(value);
+    }
+}
+fn context_value(deltas: &[Delta], index: usize) -> Option<u64> {
+    deltas
+        .get(index)
+        .copied()
+        .flatten()
+        .map(std::num::NonZeroU64::get)
+}
+#[derive(Default)]
+struct Build<'a> {
+    templates: Vec<Vec<Spec<'a>>>,
+    template_ids: HashMap<Vec<Spec<'a>>, usize>,
     shapes: Vec<usize>,
     contexts: Vec<usize>,
-    context_ids: HashMap<Vec<u8>, usize>,
-    last_values: HashMap<(usize, u32), Vec<u8>>,
+    context_ids: HashMap<&'a [u8], usize>,
+    last_values: HashMap<(usize, u32), &'a [u8]>,
     contextual: bool,
     cached_slots: bool,
     repeat_count: usize,
-    columns: HashMap<u32, Vec<Option<Vec<u8>>>>,
-    counts: HashMap<Vec<u8>, usize>,
-    tx_values: HashSet<Vec<u8>>,
+    columns: HashMap<u32, ColumnValues<'a>>,
+    usage: HashMap<&'a [u8], Usage>,
     literal_objects: usize,
     context_delta: bool,
-    deltas: HashMap<u32, Vec<Option<(u8, u64)>>>,
-    /// JC06: the current part, and the first and last part each value of 8
-    /// bytes or more appears in.
     part: usize,
-    value_parts: HashMap<Vec<u8>, (usize, usize)>,
 }
 /// One part's streams: shapes with contexts, and columns.
 #[derive(Default)]
-struct Part {
+struct Part<'a> {
     shapes: Vec<usize>,
     contexts: Vec<usize>,
-    columns: HashMap<u32, Vec<Option<Vec<u8>>>>,
-    deltas: HashMap<u32, Vec<Option<(u8, u64)>>>,
+    columns: HashMap<u32, ColumnValues<'a>>,
 }
-impl Build {
+impl<'a> Build<'a> {
     /// Ends the current part: its streams move out, and repeats and context
     /// deltas no longer refer to values before it.
-    fn take_part(&mut self) -> Part {
+    fn take_part(&mut self) -> Part<'a> {
         self.last_values.clear();
         self.part += 1;
         Part {
             shapes: std::mem::take(&mut self.shapes),
             contexts: std::mem::take(&mut self.contexts),
             columns: std::mem::take(&mut self.columns),
-            deltas: std::mem::take(&mut self.deltas),
         }
     }
-    fn slot(&mut self, spec: &mut Vec<Spec>, col: u32, value: &[u8], tx: bool, ctx: usize) {
-        if self.cached_slots
-            && self.contextual
-            && ctx != 0
-            && self
-                .last_values
-                .get(&(ctx, col))
-                .is_some_and(|v| v == value)
-        {
-            spec.push(Spec::Cached(col));
-            self.repeat_count += 1;
-            return;
-        }
-        spec.push(Spec::Slot(col));
+    fn slot(&mut self, spec: &mut Vec<Spec<'a>>, col: u32, value: &'a [u8], tx: bool, ctx: usize) {
+        let mut delta = None;
         if self.contextual && ctx != 0 {
-            let key = (ctx, col);
-            if self.last_values.get(&key).is_some_and(|v| v == value) {
-                self.columns.entry(col).or_default().push(None);
-                self.deltas.entry(col).or_default().push(None);
+            let prior = self.last_values.insert((ctx, col), value);
+            if prior == Some(value) {
+                if self.cached_slots {
+                    spec.push(Spec::Cached(col));
+                } else {
+                    spec.push(Spec::Slot(col));
+                    self.columns.entry(col).or_default().push(None, None);
+                }
                 self.repeat_count += 1;
                 return;
             }
-            let candidate = if self.context_delta && [4, 8].contains(&value.len()) {
-                self.last_values
-                    .get(&key)
-                    .filter(|p| p.len() == value.len())
-                    .map(|p| {
-                        let mut a = [0u8; 8];
-                        let mut b = [0u8; 8];
-                        let width = value.len();
-                        a[8 - width..].copy_from_slice(p);
-                        b[8 - width..].copy_from_slice(value);
-                        let d = u64::from_be_bytes(b).wrapping_sub(u64::from_be_bytes(a)) as i64;
-                        (width as u8, ((d as u64) << 1) ^ ((d >> 63) as u64))
-                    })
-            } else {
-                None
-            };
-            self.deltas.entry(col).or_default().push(candidate);
-            self.last_values.insert(key, value.to_vec());
+            if self.context_delta
+                && [4, 8].contains(&value.len())
+                && let Some(p) = prior.filter(|p| p.len() == value.len())
+            {
+                let mut a = [0u8; 8];
+                let mut b = [0u8; 8];
+                let width = value.len();
+                a[8 - width..].copy_from_slice(p);
+                b[8 - width..].copy_from_slice(value);
+                let d = u64::from_be_bytes(b).wrapping_sub(u64::from_be_bytes(a)) as i64;
+                delta = std::num::NonZeroU64::new(((d as u64) << 1) ^ ((d >> 63) as u64));
+            }
         }
-        if !self.contextual || ctx == 0 {
-            self.deltas.entry(col).or_default().push(None);
-        }
+        spec.push(Spec::Slot(col));
         self.columns
             .entry(col)
             .or_default()
-            .push(Some(value.to_vec()));
+            .push(Some(value), delta);
         if value.len() >= 8 {
-            *self.counts.entry(value.to_vec()).or_default() += 1;
-        }
-        if tx && value.len() == 32 {
-            self.tx_values.insert(value.to_vec());
-        }
-        if value.len() >= 8 {
-            let part = self.part;
-            self.value_parts
-                .entry(value.to_vec())
-                .and_modify(|p| p.1 = part)
-                .or_insert((part, part));
+            let usage = self.usage.entry(value).or_insert(Usage {
+                count: 0,
+                first: self.part,
+                last: self.part,
+                in_tx: false,
+            });
+            usage.count += 1;
+            usage.last = self.part;
+            usage.in_tx |= tx && value.len() == 32;
         }
     }
-    fn shape(&mut self, index: usize, spec: Vec<Spec>) {
+    fn shape(&mut self, index: usize, spec: Vec<Spec<'a>>) {
         let id = if let Some(&id) = self.template_ids.get(&spec) {
             id
         } else {
@@ -328,38 +396,25 @@ impl Build {
         };
         self.shapes[index] = id;
     }
-    fn context(&mut self, key: &[u8]) -> usize {
+    fn context(&mut self, key: &'a [u8]) -> usize {
         let next = self.context_ids.len() + 1;
-        *self.context_ids.entry(key.to_vec()).or_insert(next)
+        *self.context_ids.entry(key).or_insert(next)
     }
-    fn external(&mut self, key: u32, buf: &[u8]) {
+    fn external(&mut self, key: u32, buf: &'a [u8], tx: bool, ctx: usize) {
         let mut spec = vec![];
         let at = self.shapes.len();
         self.shapes.push(0);
-        self.contexts.push(0);
-        self.slot(&mut spec, key, buf, false, 0);
+        self.contexts.push(ctx);
+        self.slot(&mut spec, key, buf, tx, ctx);
         self.shape(at, spec)
     }
     fn object(
         &mut self,
-        buf: &[u8],
+        fields: Vec<stobject::Field<'a>>,
         array: bool,
         tx: bool,
-        depth: usize,
         mut ctx: usize,
     ) -> Res<()> {
-        if depth > 64 {
-            return Err("depth".into());
-        }
-        let fields = if array {
-            stobject::items(buf)
-        } else {
-            stobject::fields(buf)
-        }
-        .map_err(er)?;
-        if fields.iter().map(|f| f.raw.len()).sum::<usize>() != buf.len() {
-            return Err("parser does not cover object".into());
-        }
         if !tx
             && let Some(f) = fields
                 .iter()
@@ -378,13 +433,20 @@ impl Build {
                 return Err("field span".into());
             }
             if !f.raw[..prefix].is_empty() {
-                spec.push(Spec::Lit(f.raw[..prefix].to_vec().into()))
+                spec.push(Spec::Lit(&f.raw[..prefix]))
             }
             let ty = f.id.type_code;
             let key = (u32::from(ty) << 16) | u32::from(f.id.field_code);
             if array || ty == 14 || ty == 15 {
                 spec.push(Spec::Child);
-                self.object(f.value, !array && ty == 15, tx, depth + 1, ctx)?;
+                let nested_array = !array && ty == 15;
+                let children = if nested_array {
+                    stobject::items(f.value)
+                } else {
+                    stobject::fields(f.value)
+                }
+                .map_err(er)?;
+                self.object(children, nested_array, tx, ctx)?;
             } else if ty == 6 && f.value.len() == 48 {
                 self.slot(&mut spec, key, &f.value[..8], tx, ctx);
                 self.slot(&mut spec, key | (1 << 24), &f.value[8..28], tx, ctx);
@@ -397,45 +459,23 @@ impl Build {
                 self.slot(&mut spec, key, f.value, tx, ctx)
             }
             if !f.raw[suffix..].is_empty() {
-                spec.push(Spec::Lit(f.raw[suffix..].to_vec().into()))
+                spec.push(Spec::Lit(&f.raw[suffix..]))
             }
         }
         self.shape(at, spec);
         Ok(())
     }
-    fn document(&mut self, buf: &[u8], tx: bool, ctx: usize) -> Res<()> {
-        // Parse first, including nested arrays, so a fallback never leaves partial columns.
-        fn check(b: &[u8], array: bool, depth: usize) -> Res<()> {
-            if depth > 64 {
-                return Err("depth".into());
+    fn document(&mut self, buf: &'a [u8], tx: bool, ctx: usize) -> Res<()> {
+        // fields() validates the entire nested sequence and its end markers
+        // before this writer emits any columns, including on fallback.
+        match stobject::fields(buf) {
+            Ok(fields) => self.object(fields, false, tx, ctx),
+            Err(_) => {
+                self.literal_objects += 1;
+                self.external(0xffff_0001, buf, tx, ctx);
+                Ok(())
             }
-            let fs = if array {
-                stobject::items(b)
-            } else {
-                stobject::fields(b)
-            }
-            .map_err(er)?;
-            if fs.iter().map(|f| f.raw.len()).sum::<usize>() != b.len() {
-                return Err("coverage".into());
-            }
-            for f in fs {
-                if array || f.id.type_code == 14 || f.id.type_code == 15 {
-                    check(f.value, !array && f.id.type_code == 15, depth + 1)?
-                }
-            }
-            Ok(())
         }
-        if check(buf, false, 0).is_err() {
-            self.literal_objects += 1;
-            let mut s = vec![];
-            let at = self.shapes.len();
-            self.shapes.push(0);
-            self.contexts.push(ctx);
-            self.slot(&mut s, 0xffff_0001, buf, tx, ctx);
-            self.shape(at, s);
-            return Ok(());
-        }
-        self.object(buf, false, tx, 0, ctx)
     }
 }
 fn value_put(out: &mut Vec<u8>, b: &[u8], compact: bool) {
@@ -506,18 +546,44 @@ fn der_signature(rs: &[u8], out: &mut [u8; DER_MAX]) -> Res<usize> {
     out[1] = (at - 2) as u8;
     Ok(at)
 }
+/// Adaptive columns compare compressed sizes, then discard the compressed
+/// data. Reuse the zstd workspace and scratch buffer across the block.
+struct Trials {
+    compressor: zstd::bulk::Compressor<'static>,
+    scratch: Vec<u8>,
+}
+impl Trials {
+    fn new() -> Res<Self> {
+        Ok(Self {
+            compressor: zstd::bulk::Compressor::new(19).map_err(er)?,
+            scratch: Vec::new(),
+        })
+    }
+    fn size(&mut self, bytes: &[u8]) -> Res<usize> {
+        self.scratch.clear();
+        self.scratch
+            .reserve(zstd::zstd_safe::compress_bound(bytes.len()));
+        self.compressor
+            .compress_to_buffer(bytes, &mut self.scratch)
+            .map_err(er)
+    }
+}
+fn var_len(n: u64) -> usize {
+    (64 - n.leading_zeros()).max(1).div_ceil(7) as usize
+}
 /// Shapes, contexts and columns of one part; returns delta columns and column bytes.
 fn part_streams(
     out: &mut Vec<u8>,
-    part: &Part,
-    ids: &HashMap<Vec<u8>, usize>,
+    part: &Part<'_>,
+    ids: &HashMap<&[u8], usize>,
     opt: Options,
     v3: bool,
+    trials: &mut Trials,
 ) -> Res<(usize, usize)> {
     put(out, part.shapes.len() as u64);
     if v3 {
-        let mut shapes = vec![];
-        let mut contexts = vec![];
+        let mut shapes = Vec::with_capacity(part.shapes.len());
+        let mut contexts = Vec::with_capacity(part.contexts.len());
         let mut prev = 0u64;
         for (&id, &ctx) in part.shapes.iter().zip(&part.contexts) {
             put(&mut shapes, id as u64);
@@ -538,16 +604,11 @@ fn part_streams(
     let column_start = out.len();
     put(out, columns.len() as u64);
     let mut ndelta = 0;
-    for (&key, vs) in columns {
+    for (&key, ColumnValues { values: vs, deltas }) in columns {
         put(out, u64::from(key));
         put(out, vs.len() as u64);
         let joint_encoded = if opt.joint {
-            Some(joint::encode(
-                vs,
-                &part.deltas[&key],
-                ids,
-                opt.compact_signatures,
-            )?)
+            Some(joint::encode(vs, deltas, ids, opt.compact_signatures)?)
         } else {
             None
         };
@@ -556,93 +617,102 @@ fn part_streams(
             blob(out, joint_encoded.as_ref().ok_or("joint column")?);
             continue;
         }
-        let mut tokens = vec![];
+        let mut encoded = Vec::with_capacity(vs.len());
         for (at, v) in vs.iter().enumerate() {
-            if let Some(v) = v {
-                let mut normal = vec![];
-                if let Some(&id) = ids.get(v) {
-                    put(&mut normal, (id + if v3 { 4 } else { 2 }) as u64);
-                } else {
-                    normal.push(0);
-                    value_put(&mut normal, v, opt.compact_signatures);
-                }
-                if v3
-                    && opt.context_delta
-                    && let Some((width, z)) = part.deltas[&key][at]
-                {
-                    let mut d = vec![if width == 4 { 2 } else { 3 }];
-                    put(&mut d, z);
-                    if d.len() < normal.len() {
-                        tokens.extend(d);
-                        continue;
-                    }
-                }
-                tokens.extend(normal);
+            let Some(v) = v else {
+                encoded.push(1);
+                continue;
+            };
+            let start = encoded.len();
+            if let Some(&id) = ids.get(v) {
+                put(&mut encoded, (id + if v3 { 4 } else { 2 }) as u64);
             } else {
-                tokens.push(1);
+                encoded.push(0);
+                value_put(&mut encoded, v, opt.compact_signatures);
+            }
+            if v3
+                && opt.context_delta
+                && let Some(z) = context_value(deltas, at)
+                && 1 + var_len(z) < encoded.len() - start
+            {
+                encoded.truncate(start);
+                encoded.push(if v.len() == 4 { 2 } else { 3 });
+                put(&mut encoded, z);
             }
         }
-        let candidate = if opt.numeric_delta && vs.iter().all(Option::is_some) {
-            delta(&vs.iter().flatten().cloned().collect::<Vec<_>>())
-        } else {
-            None
-        };
-        let (mode, encoded) = if let Some(d) = candidate {
-            if compress(&d)?.len() < compress(&tokens)?.len() {
-                ndelta += 1;
-                (1, d)
-            } else {
-                (0, tokens)
+        // A tie keeps the earlier encoding. Measure the current winner
+        // once, even when comparing several alternatives.
+        let mut mode = 0;
+        let mut size = None;
+        let mut consider = |tag: u8, alternative: Vec<u8>| -> Res<bool> {
+            if alternative == encoded {
+                return Ok(false);
             }
-        } else {
-            (0, tokens)
-        };
-        let (mode, encoded) = if let Some(joint) = joint_encoded {
-            if compress(&joint)?.len() < compress(&encoded)?.len() {
-                (2, joint)
-            } else {
-                (mode, encoded)
+            let current = match size {
+                Some(n) => n,
+                None => trials.size(&encoded)?,
+            };
+            let other = trials.size(&alternative)?;
+            size = Some(current.min(other));
+            if other >= current {
+                return Ok(false);
             }
-        } else {
-            (mode, encoded)
+            mode = tag;
+            encoded = alternative;
+            Ok(true)
         };
-        let (mode, encoded) = if opt.joint && opt.recent {
-            let candidate =
-                joint::encode_recent(vs, &part.deltas[&key], ids, opt.compact_signatures, true)?;
-            if compress(&candidate)?.len() < compress(&encoded)?.len() {
-                (2, candidate)
-            } else {
-                (mode, encoded)
+        if opt.numeric_delta
+            && let Some(d) = delta(vs)
+            && consider(1, d)?
+        {
+            ndelta += 1;
+        }
+        if let Some(joint) = joint_encoded {
+            consider(2, joint)?;
+            if opt.recent {
+                consider(
+                    2,
+                    joint::encode_recent(vs, deltas, ids, opt.compact_signatures, true)?,
+                )?;
             }
-        } else {
-            (mode, encoded)
-        };
+        }
         out.push(mode);
         blob(out, &encoded);
     }
     Ok((ndelta, out.len() - column_start))
 }
 /// Exact bytes of a row as `rows_bytes` writes it.
-fn row_size(row: &Row) -> usize {
-    20 + row.header.len()
-        + row
-            .txs
-            .iter()
-            .map(|(t, m)| 8 + t.len() + m.len())
-            .sum::<usize>()
-        + row.patches.iter().map(|(_, v)| 36 + v.len()).sum::<usize>()
+pub fn row_size(row: &Row) -> usize {
+    row.view().size()
 }
+impl RowView<'_> {
+    /// Exact length of this row including the record length prefix.
+    pub fn size(&self) -> usize {
+        20 + self.header.len()
+            + self
+                .txs
+                .iter()
+                .map(|(t, m)| 8 + t.len() + m.len())
+                .sum::<usize>()
+            + self
+                .patches
+                .iter()
+                .map(|(_, v)| 36 + v.len())
+                .sum::<usize>()
+    }
+}
+
 fn compress(b: &[u8]) -> Res<Vec<u8>> {
     zstd::bulk::compress(b, 19).map_err(er)
 }
-fn delta(values: &[Vec<u8>]) -> Option<Vec<u8>> {
-    let width = values.first()?.len();
-    if ![4, 8].contains(&width) || values.iter().any(|v| v.len() != width) {
+fn delta(values: &[Option<&[u8]>]) -> Option<Vec<u8>> {
+    let width = values.first()?.as_ref()?.len();
+    if ![4, 8].contains(&width) || values.iter().any(|v| v.is_none_or(|v| v.len() != width)) {
         return None;
     }
     let mut out = vec![width as u8];
     let mut prev = 0u64;
-    for b in values {
+    for b in values.iter().flatten() {
         let mut bytes = [0; 8];
         bytes[8 - width..].copy_from_slice(b);
         let v = u64::from_be_bytes(bytes);
@@ -697,18 +767,19 @@ fn key_recipe(ty: u16, fs: &[stobject::Field<'_>], key: &[u8]) -> Option<KeyReci
         None
     }
 }
-fn key_recipes(rows: &[Row]) -> HashMap<Vec<u8>, KeyRecipe> {
+fn key_recipes(rows: &[RowView<'_>]) -> HashMap<Vec<u8>, KeyRecipe> {
     let mut out = HashMap::new();
     for row in rows {
-        for (k, v) in &row.patches {
-            if let Ok(fs) = stobject::fields(v)
+        for (k, v) in row.patches {
+            if !out.contains_key(k.as_slice())
+                && let Ok(fs) = stobject::fields(v)
                 && let Some(ty) = field(&fs, 1, 1).and_then(|x| <[u8; 2]>::try_from(x).ok())
                 && let Some(recipe) = key_recipe(u16::from_be_bytes(ty), &fs, k)
             {
                 out.entry(k.to_vec()).or_insert(recipe);
             }
         }
-        for (_, m) in &row.txs {
+        for (_, m) in row.txs {
             let Ok(fs) = stobject::fields(m) else {
                 continue;
             };
@@ -728,6 +799,9 @@ fn key_recipes(rows: &[Row]) -> HashMap<Vec<u8>, KeyRecipe> {
                 let Some(key) = field(&inn, 5, 6).filter(|x| x.len() == 32) else {
                     continue;
                 };
+                if out.contains_key(key) {
+                    continue;
+                }
                 let Some(ty) = field(&inn, 1, 1).and_then(|x| <[u8; 2]>::try_from(x).ok()) else {
                     continue;
                 };
@@ -814,20 +888,20 @@ pub struct Stats {
 }
 /// Stable physical processing order; source order is restored by a stored permutation.
 /// Malformed/missing/duplicate TransactionIndex falls back to original order.
-fn processing_order(row: &Row) -> Vec<usize> {
+fn processing_order(row: &RowView<'_>) -> Vec<usize> {
     let mut indexed = Vec::with_capacity(row.txs.len());
     for (i, (_, m)) in row.txs.iter().enumerate() {
-        let Ok(fs) = stobject::fields(m) else {
-            return (0..row.txs.len()).collect();
-        };
-        let indices: Vec<_> = fs
-            .iter()
-            .filter(|f| f.id.type_code == 2 && f.id.field_code == 28)
-            .collect();
-        let [only] = indices.as_slice() else {
-            return (0..row.txs.len()).collect();
-        };
-        let Ok(index) = <[u8; 4]>::try_from(only.value) else {
+        let mut index = None;
+        let mut duplicate = false;
+        let parsed = stobject::visit(m, |path, field| {
+            if path.is_empty() && field.id.type_code == 2 && field.id.field_code == 28 {
+                duplicate |= index.replace(field.value).is_some();
+            }
+        });
+        let Some(index) = index
+            .filter(|_| parsed.is_ok() && !duplicate)
+            .and_then(|v| <[u8; 4]>::try_from(v).ok())
+        else {
             return (0..row.txs.len()).collect();
         };
         indexed.push((u32::from_be_bytes(index), i));
@@ -839,6 +913,9 @@ fn processing_order(row: &Row) -> Vec<usize> {
     indexed.into_iter().map(|(_, i)| i).collect()
 }
 pub fn encode_block(rows: &[Row], opt: Options) -> Res<(Vec<u8>, Stats)> {
+    encode_views(&views(rows), opt)
+}
+fn encode_views(rows: &[RowView<'_>], opt: Options) -> Res<(Vec<u8>, Stats)> {
     let v5 = opt.chronological || opt.cached_slots;
     if v5 && !opt.joint {
         return Err("sequential options require joint".into());
@@ -858,10 +935,11 @@ pub fn encode_block(rows: &[Row], opt: Options) -> Res<(Vec<u8>, Stats)> {
     put(&mut layout, rows.len() as u64);
     let mut parts = vec![];
     let mut part_ledgers = vec![];
-    let mut orders = vec![];
+    let mut hashes = HashMap::new();
+    let mut first_tx = 0;
     let (mut part_raw, mut part_rows) = (0usize, 0usize);
     for r in rows {
-        let size = row_size(r);
+        let size = r.size();
         if chunked && part_rows > 0 && part_raw + size > opt.part_raw {
             parts.push(b.take_part());
             part_ledgers.push(part_rows);
@@ -870,23 +948,32 @@ pub fn encode_block(rows: &[Row], opt: Options) -> Res<(Vec<u8>, Stats)> {
         part_raw += size;
         part_rows += 1;
         put(&mut layout, u64::from(r.seq));
-        b.external(0xffff_0002, &r.header);
+        b.external(HEADER_COLUMN, r.header, false, 0);
         put(&mut layout, r.txs.len() as u64);
         let order: Vec<usize> = if opt.chronological {
             processing_order(r)
         } else {
             (0..r.txs.len()).collect()
         };
+        let changed = v5 && order.iter().enumerate().any(|(i, &j)| i != j);
+        let tx_ids: Vec<_> = if opt.derive_hashes || opt.hash_order && changed {
+            r.txs.iter().map(|(t, _)| shamap::tx_id(t)).collect()
+        } else {
+            vec![]
+        };
+        if opt.derive_hashes {
+            // Older formats number transactions in original order.
+            // In JC06 hash references use the encoded position.
+            for (k, &original) in order.iter().enumerate() {
+                let i = if chunked { original } else { k };
+                hashes.insert(tx_ids[i], (first_tx + k, b.part));
+            }
+        }
+        first_tx += r.txs.len();
         if v5 {
             let order_start = layout.len();
-            let changed = order.iter().enumerate().any(|(i, &j)| i != j);
-            let hashes: Vec<_> = if opt.hash_order && changed {
-                r.txs.iter().map(|(t, _)| shamap::tx_id(t)).collect()
-            } else {
-                vec![]
-            };
             reordered_ledgers += usize::from(changed);
-            let canonical = !hashes.is_empty() && hashes.windows(2).all(|w| w[0] < w[1]);
+            let canonical = opt.hash_order && changed && tx_ids.windows(2).all(|w| w[0] < w[1]);
             canonical_ledgers += usize::from(canonical);
             layout.push(if canonical { 2 } else { u8::from(changed) });
             if changed && !canonical {
@@ -901,48 +988,26 @@ pub fn encode_block(rows: &[Row], opt: Options) -> Res<(Vec<u8>, Stats)> {
             b.document(t, true, 0)?;
             b.document(m, false, 0)?
         }
-        orders.push(order);
         put(&mut layout, r.patches.len() as u64);
-        for (k, v) in &r.patches {
-            b.external(0xffff_0003, k);
+        for (k, v) in r.patches {
+            b.external(0xffff_0003, k, false, 0);
             let ctx = b.context(k);
             b.document(v, false, ctx)?
         }
     }
     parts.push(b.take_part());
     part_ledgers.push(part_rows);
-    // A derived hash names its transaction by position: in JC06 the position
-    // in encoding order, which a reader finds without hashing a ledger; before
-    // JC06 the position in the original order.
-    let mut hashes: HashMap<Vec<u8>, usize> = if chunked {
-        rows.iter()
-            .zip(&orders)
-            .flat_map(|(r, o)| o.iter().map(|&i| &r.txs[i].0))
-            .enumerate()
-            .map(|(i, t)| (shamap::tx_id(t).to_vec(), i))
-            .collect()
-    } else {
-        rows.iter()
-            .flat_map(|r| r.txs.iter())
-            .enumerate()
-            .map(|(i, (t, _))| (shamap::tx_id(t).to_vec(), i))
-            .collect()
-    };
-    // In JC06 a derived hash names a transaction of the same part as every
-    // use of it, so reading a part never compiles another.
+    // No more fields will be assigned a context or a shape. Release the
+    // reverse indexes before building dictionaries or trying encodings.
+    b.template_ids = HashMap::new();
+    b.context_ids = HashMap::new();
+    b.last_values = HashMap::new();
+    // A JC06 hash can only refer to a transaction in its own part.
     if chunked {
-        let mut tx_part = vec![];
-        let mut ledger = 0;
-        for (p, &n) in part_ledgers.iter().enumerate() {
-            for r in &rows[ledger..ledger + n] {
-                tx_part.extend(std::iter::repeat_n(p, r.txs.len()));
-            }
-            ledger += n;
-        }
-        hashes.retain(|v, i| {
-            b.value_parts
-                .get(v)
-                .is_none_or(|&(a, z)| a == z && a == tx_part[*i])
+        hashes.retain(|v, (_, part)| {
+            b.usage
+                .get(v.as_slice())
+                .is_none_or(|u| u.first == u.last && u.first == *part)
         });
     }
     let kr = if opt.derive_keys {
@@ -951,33 +1016,33 @@ pub fn encode_block(rows: &[Row], opt: Options) -> Res<(Vec<u8>, Stats)> {
         HashMap::new()
     };
     let mut values: Vec<_> = b
-        .counts
+        .usage
         .iter()
         .filter(|(v, n)| {
-            (opt.dictionaries && **n >= 2 && !(opt.joint && [4, 8].contains(&v.len())))
-                || ((opt.derive_hashes && hashes.contains_key(*v) || kr.contains_key(*v))
-                    && v.len() == 32
-                    && !b.tx_values.contains(*v))
+            (opt.dictionaries && n.count >= 2 && !(opt.joint && [4, 8].contains(&v.len())))
+                || (v.len() == 32
+                    && !n.in_tx
+                    && (opt.derive_hashes && hashes.contains_key(**v) || kr.contains_key(**v)))
         })
-        .map(|(v, _)| v.clone())
+        .map(|(&v, _)| v)
         .collect();
     // Lexicographic dictionary order improves common prefixes; deterministic output.
-    values.sort();
+    values.sort_unstable();
     // JC06: a value only one part uses goes to that part's own dictionary,
     // which only reading that part has to decode.
-    let mut local: Vec<Vec<Vec<u8>>> = vec![vec![]; parts.len()];
+    let mut local: Vec<Vec<&[u8]>> = vec![vec![]; parts.len()];
     if chunked {
-        values.retain(|v| match b.value_parts.get(v) {
-            Some(&(a, z)) if a == z => {
-                local[a].push(v.clone());
+        values.retain(|v| match b.usage.get(v) {
+            Some(u) if u.first == u.last => {
+                local[u.first].push(*v);
                 false
             }
             _ => true,
         });
     }
-    let ids: HashMap<_, _> = values
+    let mut ids: HashMap<_, _> = values
         .iter()
-        .cloned()
+        .copied()
         .enumerate()
         .map(|(i, v)| (v, i))
         .collect();
@@ -1009,10 +1074,10 @@ pub fn encode_block(rows: &[Row], opt: Options) -> Res<(Vec<u8>, Stats)> {
     let mut derived_keys = 0;
     // A dictionary entry: a hash derived from a transaction of the block, a
     // key derived from its arguments (dictionary ids or literals), or the value.
-    let mut entry = |out: &mut Vec<u8>, v: &Vec<u8>, ids: &HashMap<Vec<u8>, usize>| {
-        if v.len() == 32 && !b.tx_values.contains(v) {
+    let mut entry = |out: &mut Vec<u8>, v: &[u8], ids: &HashMap<&[u8], usize>| {
+        if v.len() == 32 && !b.usage.get(v).is_some_and(|u| u.in_tx) {
             if opt.derive_hashes
-                && let Some(&i) = hashes.get(v)
+                && let Some(&(i, _)) = hashes.get(v)
             {
                 out.push(1);
                 put(out, i as u64);
@@ -1024,7 +1089,7 @@ pub fn encode_block(rows: &[Row], opt: Options) -> Res<(Vec<u8>, Stats)> {
                 out.push(*domain);
                 put(out, args.len() as u64);
                 for arg in args {
-                    if let Some(&id) = ids.get(arg) {
+                    if let Some(&id) = ids.get(arg.as_slice()) {
                         put(out, (id + 1) as u64)
                     } else {
                         out.push(0);
@@ -1068,30 +1133,31 @@ pub fn encode_block(rows: &[Row], opt: Options) -> Res<(Vec<u8>, Stats)> {
     let mut ndelta = 0;
     let mut column_bytes = 0;
     let mut local_bytes = 0;
-    for (part, local) in parts.iter().zip(&local) {
+    let mut trials = Trials::new()?;
+    let columns_total: usize = parts.iter().map(|p| p.columns.len()).sum();
+    let part_count = parts.len();
+    for (part, local) in parts.into_iter().zip(&local) {
         let mut o = vec![];
         // A part's dictionary ids follow the shared ones.
-        let mut part_ids;
-        let ids = if chunked {
-            part_ids = ids.clone();
-            for (j, v) in local.iter().enumerate() {
-                part_ids.insert(v.clone(), values.len() + j);
+        if chunked {
+            for (j, &v) in local.iter().enumerate() {
+                ids.insert(v, values.len() + j);
             }
             put(&mut o, local.len() as u64);
             for v in local {
-                entry(&mut o, v, &part_ids);
+                entry(&mut o, v, &ids);
             }
             local_bytes += o.len();
-            &part_ids
-        } else {
-            &ids
-        };
-        let (n, c) = part_streams(&mut o, part, ids, opt, v3)?;
+        }
+        let (n, c) = part_streams(&mut o, &part, &ids, opt, v3, &mut trials)?;
+        for v in local {
+            ids.remove(v);
+        }
         ndelta += n;
         column_bytes += c;
         part_bytes.push(o);
     }
-    let columns_total: usize = parts.iter().map(|p| p.columns.len()).sum();
+    drop(trials);
     if !chunked {
         out.extend(part_bytes.pop().ok_or("block without parts")?);
     }
@@ -1114,12 +1180,15 @@ pub fn encode_block(rows: &[Row], opt: Options) -> Res<(Vec<u8>, Stats)> {
         reordered_ledgers,
         canonical_ledgers,
         order_bytes,
-        parts: parts.len(),
+        parts: part_count,
         shared_bytes: shared_len,
         ..Stats::default()
     };
     stats.local_values = local.iter().map(Vec::len).sum();
     stats.local_bytes = local_bytes;
+    // The final compressor only needs the encoded streams. Do not keep
+    // the full set of transposition tables live beside its workspace.
+    drop((b, local, values, ids, hashes, kr));
     let mut frame = vec![];
     if !chunked {
         let z = compress(&out)?;
@@ -1151,12 +1220,12 @@ pub fn encode_block(rows: &[Row], opt: Options) -> Res<(Vec<u8>, Stats)> {
     Ok((frame, stats))
 }
 pub fn decode_block(frame: &[u8]) -> Res<Vec<Row>> {
-    fast::Prepared::parse(frame)?.all_rows()
+    fast::Prepared::open(frame)?.all_rows()
 }
 
 /// Independent blocks; footer-equivalent directory is in the fixed-size front table.
 fn bounded_ranges(
-    rows: &[Row],
+    rows: &[RowView<'_>],
     max_ledgers: usize,
     max_raw: usize,
 ) -> Res<Vec<std::ops::Range<usize>>> {
@@ -1168,14 +1237,14 @@ fn bounded_ranges(
     let mut raw = 4usize;
     for (i, row) in rows.iter().enumerate() {
         let mut size = 20usize.checked_add(row.header.len()).ok_or("row size")?;
-        for (tx, meta) in &row.txs {
+        for (tx, meta) in row.txs {
             size = size
                 .checked_add(8)
                 .and_then(|n| n.checked_add(tx.len()))
                 .and_then(|n| n.checked_add(meta.len()))
                 .ok_or("TX size")?;
         }
-        for (_, value) in &row.patches {
+        for (_, value) in row.patches {
             size = size
                 .checked_add(36)
                 .and_then(|n| n.checked_add(value.len()))
@@ -1204,40 +1273,21 @@ pub fn pack_bounded(
     max_raw: usize,
     opt: Options,
 ) -> Res<(Vec<u8>, Vec<Stats>)> {
+    pack_with_workers(&views(rows), max_ledgers, max_raw, opt, 1)
+}
+
+/// Prepare independent blocks in bounded batches. Consume them in source
+/// order to preserve offsets, hashes and the exact bitstream. The calling
+/// thread encodes the first block in each batch.
+pub fn pack_with_workers(
+    rows: &[RowView<'_>],
+    max_ledgers: usize,
+    max_raw: usize,
+    opt: Options,
+    workers: usize,
+) -> Res<(Vec<u8>, Vec<Stats>)> {
     let ranges = bounded_ranges(rows, max_ledgers, max_raw)?;
-    verify(rows)?;
-    let mut blocks = vec![];
-    let mut stats = vec![];
-    for range in ranges {
-        let rs = &rows[range];
-        let raw = rows_bytes(rs);
-        if raw.len() > max_raw {
-            return Err("bounded size calculation".into());
-        }
-        if raw.len() > MAX {
-            return Err("raw block exceeds 256 MiB; choose fewer ledgers".into());
-        }
-        let (frame, s) = encode_block(rs, opt)?;
-        let mut payload = vec![];
-        if opt.part_raw > 0 {
-            // Parts are kept even where plain zstd of the raw rows would be
-            // smaller (tiny blocks): a raw block is read whole. So that is not tried.
-            payload.push(2);
-            payload.extend(frame)
-        } else {
-            let z = compress(&raw)?;
-            if frame.len() < z.len() + 8 {
-                payload.push(1);
-                payload.extend(frame)
-            } else {
-                payload.push(0);
-                payload.extend((raw.len() as u64).to_le_bytes());
-                payload.extend(z)
-            }
-        }
-        blocks.push((rs[0].seq, rs.len(), sha512_half(&raw), payload));
-        stats.push(s);
-    }
+    verify_views(rows.iter().copied())?;
     let mut out = if opt.part_raw > 0 {
         b"ASTJ6\0\0\0"
     } else if opt.chronological || opt.cached_slots {
@@ -1250,18 +1300,63 @@ pub fn pack_bounded(
         b"ASTJ2\0\0\0"
     }
     .to_vec();
-    out.extend((blocks.len() as u32).to_le_bytes());
-    let mut offset = 12 + blocks.len() * 56;
-    for (first, count, hash, payload) in &blocks {
-        out.extend(first.to_le_bytes());
-        out.extend((*count as u32).to_le_bytes());
-        out.extend((offset as u64).to_le_bytes());
-        out.extend((payload.len() as u64).to_le_bytes());
-        out.extend(hash);
-        offset += payload.len()
-    }
-    for (_, _, _, payload) in blocks {
-        out.extend(payload)
+    out.extend((ranges.len() as u32).to_le_bytes());
+    out.resize(12 + ranges.len() * 56, 0);
+    let mut stats = Vec::with_capacity(ranges.len());
+    let mut append = |rs: &[RowView<'_>], (frame, s): (Vec<u8>, Stats)| -> Res<()> {
+        let i = stats.len();
+        let offset = out.len();
+        let hash = if opt.part_raw > 0 {
+            // JC06 always keeps the individually readable parts. Only the
+            // directory digest needs the raw framing.
+            out.push(2);
+            out.extend(frame);
+            rows_hash(rs.iter().copied())
+        } else {
+            let raw = framed(rs.iter().copied());
+            let z = compress(&raw)?;
+            if frame.len() < z.len() + 8 {
+                out.push(1);
+                out.extend(frame);
+            } else {
+                out.push(0);
+                out.extend((raw.len() as u64).to_le_bytes());
+                out.extend(z);
+            }
+            sha512_half(&raw)
+        };
+        let len = out.len() - offset;
+        let at = 12 + i * 56;
+        let entry = &mut out[at..at + 56];
+        entry[..4].copy_from_slice(&rs[0].seq.to_le_bytes());
+        entry[4..8].copy_from_slice(&(rs.len() as u32).to_le_bytes());
+        entry[8..16].copy_from_slice(&(offset as u64).to_le_bytes());
+        entry[16..24].copy_from_slice(&(len as u64).to_le_bytes());
+        entry[24..].copy_from_slice(&hash);
+        stats.push(s);
+        Ok(())
+    };
+    for batch in ranges.chunks(workers.clamp(1, 8)) {
+        let first = &rows[batch[0].clone()];
+        if batch.len() == 1 {
+            append(first, encode_views(first, opt)?)?;
+            continue;
+        }
+        std::thread::scope(|scope| -> Res<()> {
+            let mut jobs = Vec::with_capacity(batch.len() - 1);
+            for range in &batch[1..] {
+                let rs = &rows[range.clone()];
+                let job = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || encode_views(rs, opt))
+                    .map_err(er)?;
+                jobs.push((rs, job));
+            }
+            append(first, encode_views(first, opt)?)?;
+            for (rs, job) in jobs {
+                append(rs, job.join().map_err(|_| "block encoder panicked")??)?;
+            }
+            Ok(())
+        })?;
     }
     Ok((out, stats))
 }
@@ -1305,7 +1400,7 @@ pub fn unpack(archive: &[u8]) -> Res<Vec<Row>> {
         let mut p = Read::new(payload);
         let rs = match p.byte()? {
             1 => decode_block(&payload[1..])?,
-            2 => fast::Prepared::parse_parts(&payload[1..])?.all_rows()?,
+            2 => fast::Prepared::open_parts(&payload[1..])?.all_rows()?,
             0 => {
                 let rawlen = p.u64()?;
                 if rawlen > MAX as u64 {
@@ -1321,7 +1416,7 @@ pub fn unpack(archive: &[u8]) -> Res<Vec<Row>> {
         };
         if rs.len() != n
             || rs.first().is_none_or(|r| r.seq != first)
-            || sha512_half(&rows_bytes(&rs)) != hash
+            || rows_hash(rs.iter().map(Row::view)) != hash
         {
             return Err("block identity".into());
         }
@@ -1368,11 +1463,17 @@ impl ArchiveFile {
         if expected > len {
             return Err("truncated directory".into());
         }
-        let mut entries = vec![];
+        // Cap read-ahead at the end of the directory. Payloads stay on
+        // disk until the first request for the corresponding block.
+        let mut directory = std::io::BufReader::with_capacity(
+            (count * 56).min(64 << 10),
+            (&mut file).take((count * 56) as u64),
+        );
+        let mut entries = Vec::with_capacity(count.min(4096));
         let mut next_seq = None;
         for _ in 0..count {
             let mut buf = [0u8; 56];
-            file.read_exact(&mut buf).map_err(er)?;
+            directory.read_exact(&mut buf).map_err(er)?;
             let mut r = Read::new(&buf);
             let first = r.u32()?;
             let count = r.u32()? as usize;
@@ -1420,7 +1521,7 @@ impl ArchiveFile {
         let mut p = Read::new(&payload);
         let rows = match p.byte()? {
             1 => decode_block(&payload[1..])?,
-            2 => fast::Prepared::parse_parts(&payload[1..])?.all_rows()?,
+            2 => fast::Prepared::open_parts(&payload[1..])?.all_rows()?,
             0 => {
                 let n = p.u64()?;
                 if n > MAX as u64 {
@@ -1436,7 +1537,7 @@ impl ArchiveFile {
         };
         if rows.len() != e.count
             || rows.first().is_none_or(|r| r.seq != e.first)
-            || sha512_half(&rows_bytes(&rows)) != e.hash
+            || rows_hash(rows.iter().map(Row::view)) != e.hash
         {
             return Err("block identity".into());
         }
@@ -1481,7 +1582,8 @@ mod tests {
             .iter()
             .map(|v| v.to_be_bytes().to_vec())
             .collect::<Vec<_>>();
-        let bytes = delta(&values).unwrap();
+        let views: Vec<_> = values.iter().map(|v| Some(v.as_slice())).collect();
+        let bytes = delta(&views).unwrap();
         let mut r = Read::new(&bytes);
         assert_eq!(r.byte().unwrap(), 8);
         let mut p = 0u64;
@@ -1694,15 +1796,15 @@ mod bounded_tests {
         let rows = vec![row; 5];
         let two = rows_bytes(&rows[..2]).len();
         assert_eq!(
-            bounded_ranges(&rows, 1024, two).unwrap(),
+            bounded_ranges(&views(&rows), 1024, two).unwrap(),
             vec![0..2, 2..4, 4..5]
         );
         assert_eq!(
-            bounded_ranges(&rows, 1, two).unwrap(),
+            bounded_ranges(&views(&rows), 1, two).unwrap(),
             vec![0..1, 1..2, 2..3, 3..4, 4..5]
         );
-        assert!(bounded_ranges(&rows, 1024, rows_bytes(&rows[..1]).len() - 1).is_err());
-        assert!(bounded_ranges(&rows, 0, two).is_err());
+        assert!(bounded_ranges(&views(&rows), 1024, rows_bytes(&rows[..1]).len() - 1).is_err());
+        assert!(bounded_ranges(&views(&rows), 0, two).is_err());
     }
 }
 
@@ -1752,7 +1854,7 @@ mod sequential_tests {
             ],
             patches: vec![([7; 32], value(9)), ([8; 32], vec![])],
         };
-        assert_eq!(processing_order(&r), vec![1, 2, 0]);
+        assert_eq!(processing_order(&r.view()), vec![1, 2, 0]);
         for cached in [false, true] {
             let (frame, s) = encode_block(std::slice::from_ref(&r), options(cached)).unwrap();
             assert!(s.derived_hashes > 0);
@@ -1781,7 +1883,7 @@ mod sequential_tests {
                     .collect(),
                 patches: vec![],
             };
-            assert_eq!(processing_order(&r), vec![0, 1]);
+            assert_eq!(processing_order(&r.view()), vec![0, 1]);
             let (f, _) = encode_block(std::slice::from_ref(&r), options(true)).unwrap();
             assert_eq!(decode_block(&f).unwrap(), vec![r]);
         }
@@ -1860,7 +1962,11 @@ mod sequential_tests {
             };
             let (f, _) = encode_block(std::slice::from_ref(&r), opt).unwrap();
             let mut p = fast::Prepared::for_read(&f).unwrap();
-            assert!(p.tree.is_empty() && p.plans.is_empty() && p.tree_docs.is_empty());
+            assert_eq!(p.ledger_count(), 1);
+            assert_eq!(
+                fast::Prepared::parse(&f).unwrap().all_rows().unwrap(),
+                vec![r.clone()]
+            );
             for i in (0..r.txs.len()).rev() {
                 assert_eq!(p.tx(i).unwrap(), r.txs[i]);
             }
@@ -1954,6 +2060,33 @@ mod part_tests {
         }
         assert!(fast::Prepared::open(&frame).is_err());
         assert!(fast::Prepared::open_parts(&whole).is_err());
+    }
+    #[test]
+    fn ids_follow_the_returned_pairs_in_every_storage_order() {
+        let rs = rows();
+        for raw in [0, 1, 700, 1 << 20] {
+            for chronological in [true, false] {
+                let opt = Options {
+                    chronological,
+                    ..options(raw)
+                };
+                let (frame, _) = encode_block(&rs, opt).unwrap();
+                let mut p = if raw == 0 {
+                    fast::Prepared::open(&frame)
+                } else {
+                    fast::Prepared::open_parts(&frame)
+                }
+                .unwrap();
+                for i in (0..rs.len()).rev().chain(0..rs.len()) {
+                    let (row, ids) = p.row_with_ids(i).unwrap();
+                    assert_eq!(row.txs, rs[i].txs);
+                    assert_eq!(row.header, rs[i].header);
+                    assert!(row.patches.is_empty());
+                    let expected: Vec<_> = row.txs.iter().map(|(t, _)| shamap::tx_id(t)).collect();
+                    assert_eq!(ids, expected);
+                }
+            }
+        }
     }
     #[test]
     fn one_transaction_compiles_only_its_part() {

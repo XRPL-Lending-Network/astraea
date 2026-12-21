@@ -33,17 +33,19 @@
 //! written: a transaction tail without changes left by a crash is not read and gets
 //! rewritten in the next segment.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use astraea_journal_codec::pool::TxAt;
 use witness_core::ledger::HEADER_LEN;
 use witness_core::sha512_half;
 
-use crate::ledger::Ledger;
+use crate::ledger::{Ledger, read_changes, read_frame};
 
 const TX_MAGIC: &[u8; 6] = b"XWLT\x00\x01";
 const TX_IDX_MAGIC: &[u8; 6] = b"XWTI\x00\x01";
@@ -57,6 +59,12 @@ const CH_ENTRY: usize = 4 + 4 + 8 + 4;
 const NO_DICT: [u8; 32] = [0; 32];
 /// Decompressed transaction frames in the reader's cache.
 const TX_CACHE: usize = 64;
+/// On-demand ID order for whole-ledger queries. At most 4 MiB across
+/// the frame cache. Larger ledgers use request-local scratch space.
+const ORDER_BYTES: usize = 64 << 10;
+/// Two bytes per TransactionIndex, up to 16 KiB per shared frame.
+const INDEX_LIMIT: usize = 8192;
+type TxPosition = ([u8; 32], u32);
 const CH_CACHE: usize = 2;
 
 type Res<T> = Result<T, String>;
@@ -162,47 +170,202 @@ impl Dict {
 
 /// Transaction frame: header, transaction count, pairs.
 pub fn tx_frame(l: &Ledger) -> Vec<u8> {
-    let size: usize = l
-        .transactions
-        .iter()
-        .map(|(t, m)| t.len() + m.len() + 8)
-        .sum();
-    let mut out = Vec::with_capacity(HEADER_LEN + 4 + size);
-    out.extend_from_slice(&l.header);
-    out.extend_from_slice(&(l.transactions.len() as u32).to_le_bytes());
-    for (t, m) in &l.transactions {
-        out.extend_from_slice(&(t.len() as u32).to_le_bytes());
-        out.extend_from_slice(t);
-        out.extend_from_slice(&(m.len() as u32).to_le_bytes());
-        out.extend_from_slice(m);
-    }
-    out
+    l.transaction_frame()
 }
 
-/// A ledger's changes in `Ledger::encode` format, without the header and transactions.
-fn changes_part(l: &Ledger) -> Vec<u8> {
-    let mut e = Ledger {
-        header: Vec::new(),
-        transactions: Vec::new(),
-        changes: l.changes.clone(),
-    }
-    .encode();
-    // encode without a header: u32 of 0 transactions, then the changes.
-    e.drain(..4);
-    e
+/// A decompressed hot frame. Check the whole frame once, including the
+/// unrequested tail. Each transaction then costs one u32 in the cache and
+/// can be borrowed without decoding or copying its neighbours.
+#[derive(Debug)]
+pub(crate) struct TxFrame {
+    bytes: Vec<u8>,
+    offsets: Vec<u32>,
+    order: OnceLock<Vec<TxPosition>>,
+    positions: OnceLock<Vec<u16>>,
 }
 
-/// A ledger from a transaction frame and a chunk of changes.
-fn assemble(frame: &[u8], changes: Option<&[u8]>) -> Res<Ledger> {
-    if frame.len() < HEADER_LEN + 4 {
-        return Err("transaction frame truncated".into());
+impl TxFrame {
+    fn parse(bytes: Vec<u8>, seq: u32) -> Res<Self> {
+        Self::checked(bytes, seq, false)
     }
-    let mut body = frame.to_vec();
-    match changes {
-        Some(c) => body.extend_from_slice(c),
-        None => body.extend_from_slice(&0u32.to_le_bytes()),
+
+    fn checked(mut bytes: Vec<u8>, seq: u32, pending: bool) -> Res<Self> {
+        let header = bytes
+            .get(..HEADER_LEN)
+            .ok_or_else(|| corrupt("short header".into()))?;
+        let got = witness_core::ledger::LedgerHeader::parse(header)
+            .map_err(|e| corrupt(e.to_string()))?
+            .sequence;
+        if got != seq {
+            return Err(corrupt(format!(
+                "the address of ledger {seq} holds a frame of ledger {got}"
+            )));
+        }
+        if bytes.len() > u32::MAX as usize {
+            return Err(corrupt("transaction frame too large".into()));
+        }
+        let (offsets, end) = read_frame(&bytes, |at, _, _| at as u32).map_err(corrupt)?;
+        if pending {
+            read_changes(&bytes[end..], None).map_err(corrupt)?;
+            bytes.truncate(end);
+        } else if end != bytes.len() {
+            return Err(corrupt("trailing bytes in transaction frame".into()));
+        }
+        Ok(Self {
+            bytes,
+            offsets,
+            order: OnceLock::new(),
+            positions: OnceLock::new(),
+        })
     }
-    Ledger::decode(&body)
+
+    fn pair(&self, pos: usize) -> (&[u8], &[u8]) {
+        let at = self.offsets[pos] as usize;
+        let end = at + 4 + le32(&self.bytes, at) as usize;
+        let meta_end = end + 4 + le32(&self.bytes, end) as usize;
+        (&self.bytes[at + 4..end], &self.bytes[end + 4..meta_end])
+    }
+}
+
+/// Hot reads share the cache entry. Pending reads index their own buffer.
+/// Cold reads already own the individual transactions.
+#[derive(Debug)]
+pub(crate) enum Transactions {
+    Hot(Arc<TxFrame>),
+    Owned(Ledger),
+    Indexed(Ledger, Vec<TxPosition>),
+}
+
+/// TransactionIndex from metadata.
+pub(crate) fn tx_index_of(meta: &[u8]) -> Option<u32> {
+    use witness_core::stobject::{self, FieldId, types};
+    // Canonical metadata starts with TransactionIndex (UInt32 is the lowest
+    // type in it): header 0x20 0x1C, then the value. Parsing all fields walks
+    // AffectedNodes, and a cold account_tx page does that for every
+    // transaction of every ledger it reads. Anything else is parsed in full.
+    if let [0x20, 0x1C, a, b, c, d, ..] = *meta {
+        return Some(u32::from_be_bytes([a, b, c, d]));
+    }
+    let fs = stobject::fields(meta).ok()?;
+    stobject::find(&fs, FieldId::new(types::UINT32, 28)).and_then(stobject::u32_of)
+}
+
+impl Transactions {
+    pub(crate) fn pending(body: Vec<u8>, seq: u32) -> Res<Self> {
+        Ok(Self::Hot(Arc::new(TxFrame::checked(body, seq, true)?)))
+    }
+
+    pub(crate) fn header(&self) -> &[u8] {
+        match self {
+            Self::Hot(f) => &f.bytes[..HEADER_LEN],
+            Self::Owned(l) | Self::Indexed(l, _) => &l.header,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Hot(f) => f.offsets.len(),
+            Self::Owned(l) | Self::Indexed(l, _) => l.transactions.len(),
+        }
+    }
+
+    fn pair(&self, pos: usize) -> (&[u8], &[u8]) {
+        match self {
+            Self::Hot(f) => f.pair(pos),
+            Self::Owned(l) | Self::Indexed(l, _) => {
+                let (t, m) = &l.transactions[pos];
+                (t, m)
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, pos: usize) -> Option<(&[u8], &[u8])> {
+        (pos < self.len()).then(|| self.pair(pos))
+    }
+
+    pub(crate) fn iter(&self) -> impl ExactSizeIterator<Item = (&[u8], &[u8])> {
+        (0..self.len()).map(|pos| self.pair(pos))
+    }
+
+    /// Keep the first occurrence, just like the linear walk. A frame can
+    /// have gaps or out-of-range indices. Those outside the table and
+    /// one-off reads (including pending ledgers) use the original walk.
+    pub(crate) fn index_position(&self, index: u32) -> Res<Option<usize>> {
+        let n = self.len();
+        if let Self::Hot(frame) = self
+            && (index as usize) < n
+            && n <= INDEX_LIMIT
+            && Arc::strong_count(frame) > 1
+        {
+            crate::limits::check()?;
+            let positions = match frame.positions.get() {
+                Some(positions) => positions,
+                None => {
+                    let mut positions = vec![u16::MAX; n];
+                    for (pos, (_, meta)) in self.iter().enumerate() {
+                        if pos % 64 == 0 {
+                            crate::limits::check()?;
+                        }
+                        if let Some(k) = tx_index_of(meta)
+                            && let Some(v) = positions.get_mut(k as usize)
+                            && *v == u16::MAX
+                        {
+                            *v = pos as u16;
+                        }
+                    }
+                    frame.positions.get_or_init(|| positions)
+                }
+            };
+            let pos = positions[index as usize];
+            return Ok((pos != u16::MAX).then_some(pos as usize));
+        }
+        for (pos, (_, meta)) in self.iter().enumerate() {
+            if pos % 64 == 0 {
+                crate::limits::check()?;
+            }
+            if tx_index_of(meta) == Some(index) {
+                return Ok(Some(pos));
+            }
+        }
+        Ok(None)
+    }
+
+    /// IDs and positions in RPC order. Only a successful complete
+    /// walk can populate the frame's lazy table. A timed-out request
+    /// leaves it empty for the next reader.
+    pub(crate) fn ordered(&self) -> Res<Cow<'_, [TxPosition]>> {
+        let cache = match self {
+            Self::Indexed(_, ids) => return Ok(Cow::Borrowed(ids)),
+            Self::Hot(f) if self.len() <= ORDER_BYTES / std::mem::size_of::<TxPosition>() => {
+                Some(&f.order)
+            }
+            _ => None,
+        };
+        if let Some(ids) = cache.and_then(OnceLock::get) {
+            return Ok(Cow::Borrowed(ids));
+        }
+        let mut ids = Vec::with_capacity(self.len());
+        for (pos, (tx, _)) in self.iter().enumerate() {
+            crate::limits::check()?;
+            ids.push((witness_core::shamap::tx_id(tx), pos as u32));
+        }
+        ids.sort_unstable();
+        Ok(match cache {
+            Some(slot) => Cow::Borrowed(slot.get_or_init(|| ids)),
+            None => Cow::Owned(ids),
+        })
+    }
+
+    pub(crate) fn into_ledger(self) -> Ledger {
+        if let Self::Owned(l) | Self::Indexed(l, _) = self {
+            return l;
+        }
+        Ledger {
+            header: self.header().to_vec(),
+            transactions: self.iter().map(|(t, m)| (t.to_vec(), m.to_vec())).collect(),
+            changes: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -222,8 +385,8 @@ pub struct HistoryWriter {
     changes_level: i32,
     changes_group: u32,
     delta: bool,
-    /// Ledger sequence, the ledger itself and its changes record.
-    pending: Vec<(u32, Ledger, Vec<u8>)>,
+    /// Sequence, compressed transaction frame and changes record.
+    pending: Vec<(u32, Box<[u8]>, Vec<u8>)>,
 }
 
 /// Previous version of an object as of a ledger: `(key, ledger) → object`.
@@ -348,15 +511,22 @@ impl HistoryWriter {
         {
             return Err(format!("ledgers out of sequence: {last} → {sequence}"));
         }
-        let l = Ledger::decode(&body)?;
-        let record = if self.delta {
+        // The serialized ledger already starts with the exact frame to
+        // compress. Keep the compressed bytes while the group fills instead
+        // of a decoded ledger and a second copy of all its changes.
+        let (end, record) = if self.delta {
+            let (l, end) = Ledger::decode_with_frame(&body)?;
             let prev = prev.ok_or("format 3 changes need the previous version of objects")?;
             let at = sequence - 1;
-            crate::delta::encode(&l, sequence, &|k| prev(k, at))?.0
+            (end, crate::delta::encode(&l, sequence, &|k| prev(k, at))?.0)
         } else {
-            changes_part(&l)
+            let (_, end) = read_frame(&body, |_, _, _| ())?;
+            read_changes(&body[end..], None)?;
+            (end, body[end..].to_vec())
         };
-        self.pending.push((sequence, l, record));
+        let frame = self.tx_comp.compress(&body[..end]).map_err(io)?;
+        self.pending
+            .push((sequence, frame.into_boxed_slice(), record));
         if self.pending.len() as u32 >= self.changes_group {
             self.flush()?;
         }
@@ -374,9 +544,8 @@ impl HistoryWriter {
         }
         let w = &mut self.w;
         let mut idx = Vec::with_capacity(self.pending.len() * TX_ENTRY);
-        for (seq, l, _) in &self.pending {
-            let z = self.tx_comp.compress(&tx_frame(l)).map_err(io)?;
-            w.tx.write_all(&z).map_err(io)?;
+        for (seq, z, _) in &self.pending {
+            w.tx.write_all(z).map_err(io)?;
             idx.extend_from_slice(&seq.to_le_bytes());
             idx.extend_from_slice(&w.tx_offset.to_le_bytes());
             idx.extend_from_slice(&(z.len() as u32).to_le_bytes());
@@ -386,7 +555,13 @@ impl HistoryWriter {
         w.tx_idx.write_all(&idx).map_err(io)?;
         w.tx_idx.sync_data().map_err(io)?;
 
-        let mut raw = (self.pending.len() as u32).to_le_bytes().to_vec();
+        let size = 4 + self
+            .pending
+            .iter()
+            .map(|(_, _, p)| 8 + p.len())
+            .sum::<usize>();
+        let mut raw = Vec::with_capacity(size);
+        raw.extend_from_slice(&(self.pending.len() as u32).to_le_bytes());
         for (seq, _, p) in &self.pending {
             raw.extend_from_slice(&seq.to_le_bytes());
             raw.extend_from_slice(&(p.len() as u32).to_le_bytes());
@@ -490,7 +665,7 @@ fn scan_with(dir: &Path, known: &[Dict], warn: bool) -> Res<Vec<Arc<Segment>>> {
             .strip_prefix("txl-")
             .and_then(|r| r.strip_suffix(".xwlt"))
             .and_then(|f| f.parse::<u32>().ok())
-            .ok_or(format!("{name}: segment name has no ledger sequence"))?;
+            .ok_or_else(|| format!("{name}: segment name has no ledger sequence"))?;
         found.push((start, name, tx_path));
     }
     let newest = found.iter().map(|f| f.0).max();
@@ -612,15 +787,17 @@ fn check_index(
     Ok(())
 }
 
-type Cache = Mutex<VecDeque<((usize, u32), Arc<Vec<u8>>)>>;
+type CacheSlot<T> = Arc<OnceLock<Res<Arc<T>>>>;
+type Cache<T> = Mutex<VecDeque<((usize, u32), CacheSlot<T>)>>;
 
 /// History reader. New segments and groups become visible after `refresh`; `get`
 /// calls it itself when the ledger is past the known end.
 pub struct HistoryReader {
     dir: PathBuf,
     segments: RwLock<Arc<Vec<Arc<Segment>>>>,
-    tx_cache: Cache,
-    ch_cache: Cache,
+    tx_cache: Cache<TxFrame>,
+    pub(crate) rendered_rows: crate::rowcache::Rows,
+    ch_cache: Cache<Vec<u8>>,
     /// Previous object versions, for format 3 changes.
     prev: Option<Arc<PrevAt>>,
     cold: RwLock<Arc<crate::cold::Cold>>,
@@ -640,25 +817,38 @@ impl std::fmt::Debug for HistoryReader {
     }
 }
 
-fn cached(
-    cache: &Cache,
+fn cached<T>(
+    cache: &Cache<T>,
     key: (usize, u32),
     cap: usize,
-    load: impl FnOnce() -> Res<Vec<u8>>,
-) -> Res<Arc<Vec<u8>>> {
-    if let Some((_, v)) = cache
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .iter()
-        .find(|(k, _)| *k == key)
-    {
-        return Ok(v.clone());
+    load: impl FnOnce() -> Res<T>,
+) -> Res<Arc<T>> {
+    // Reserve the slot before reading. Concurrent requests for one
+    // frame share decompression without holding the cache lock during I/O.
+    let slot = {
+        let mut entries = cache.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((_, slot)) = entries.iter().find(|(k, _)| *k == key) {
+            if let Some(result) = slot.get() {
+                return result.clone();
+            }
+            slot.clone()
+        } else {
+            let slot = Arc::new(OnceLock::new());
+            entries.push_front((key, slot.clone()));
+            entries.truncate(cap);
+            slot
+        }
+    };
+    let result = slot.get_or_init(|| load().map(Arc::new));
+    if result.is_err() {
+        // A later request may succeed. A replacement slot for the same
+        // key can already be present if this one was evicted during I/O.
+        cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|(_, entry)| !Arc::ptr_eq(entry, &slot));
     }
-    let v = Arc::new(load()?);
-    let mut c = cache.lock().unwrap_or_else(|p| p.into_inner());
-    c.push_front((key, v.clone()));
-    c.truncate(cap);
-    Ok(v)
+    result.clone()
 }
 
 impl HistoryReader {
@@ -670,6 +860,7 @@ impl HistoryReader {
             dir: dir.to_path_buf(),
             segments: RwLock::new(Arc::new(scan(dir)?)),
             tx_cache: Mutex::new(VecDeque::new()),
+            rendered_rows: Default::default(),
             ch_cache: Mutex::new(VecDeque::new()),
             prev: None,
             cold: RwLock::new(Arc::new(crate::cold::Cold::open(dir)?)),
@@ -846,17 +1037,18 @@ impl HistoryReader {
         Ok(None)
     }
 
-    fn frame(&self, i: usize, s: &Segment, k: usize) -> Res<Arc<Vec<u8>>> {
+    fn frame(&self, i: usize, s: &Segment, k: usize) -> Res<Arc<TxFrame>> {
         let (seq, off, len) = s.frames[k];
         cached(&self.tx_cache, (i, seq), TX_CACHE, || {
             let mut z = vec![0u8; len as usize];
             s.tx.read_exact_at(&mut z, off).map_err(io)?;
-            match &s.dict {
+            let bytes = match &s.dict {
                 Some(d) => zstd::bulk::Decompressor::with_dictionary(&d.bytes)
-                    .and_then(|mut x| x.decompress(&z, 256 << 20))
+                    .and_then(|mut x| x.decompress(&z, MAX_DECODED))
                     .map_err(io),
                 None => zstd::bulk::decompress(&z, MAX_DECODED).map_err(io),
-            }
+            }?;
+            TxFrame::parse(bytes, seq)
         })
     }
 
@@ -904,24 +1096,72 @@ impl HistoryReader {
         )))
     }
 
-    /// Parsed transaction frame of ledger `seq`, checked to be that ledger:
-    /// a whole frame of some other ledger at a wrong index address is not passed
-    /// off as the requested one.
-    fn txs_at(&self, i: usize, s: &Segment, k: usize, seq: u32) -> Res<Ledger> {
-        let l = assemble(&self.frame(i, s, k)?, None).map_err(corrupt)?;
-        let got = l.header().map_err(corrupt)?.sequence;
-        if got != seq {
-            return Err(corrupt(format!(
-                "the address of ledger {seq} holds a frame of ledger {got}"
-            )));
-        }
-        Ok(l)
-    }
-
     /// Header of a ledger in cold history only, without decoding its
     /// transactions; `None` if the ledger isn't in cold history.
     pub fn cold_header(&self, seq: u32) -> Res<Option<Vec<u8>>> {
         self.cold().header(seq)
+    }
+
+    /// The index has already been published with its cold segment.
+    /// Check for an overlapping hot frame with the same priority as
+    /// transactions_known, without rescanning the directory on each hit.
+    pub(crate) fn candidate(&self, seq: u32, pos: u32) -> Res<Option<TxAt>> {
+        if self.cold_first
+            && let Some(t) = self.cold().candidate(seq, pos)?
+        {
+            return Ok(Some(t));
+        }
+        let Some((i, s, k)) = self.find(seq) else {
+            return self.cold().candidate(seq, pos);
+        };
+        let l = Transactions::Hot(self.frame(i, &s, k)?);
+        Ok(l.get(pos as usize).map(|(tx, meta)| TxAt {
+            header: l.header().to_vec(),
+            tx: tx.to_vec(),
+            meta: meta.to_vec(),
+        }))
+    }
+
+    /// An archive can supply the IDs without materializing transaction
+    /// pairs. An overlapping hot frame takes the usual precedence.
+    pub(crate) fn cold_ids(&self, seq: u32) -> Res<Option<Vec<[u8; 32]>>> {
+        if !self.cold_first && self.find(seq).is_some() {
+            return Ok(None);
+        }
+        self.cold().tx_ids(seq)
+    }
+
+    /// Expanded cold ledgers already know their transaction IDs.
+    pub(crate) fn cold_expanded(&self, seq: u32) -> Res<Option<Arc<Transactions>>> {
+        if !self.cold_first && self.find(seq).is_some() {
+            return Ok(None);
+        }
+        self.cold().expanded(seq)
+    }
+
+    /// One CTID lookup needs neither a page map nor a worker group.
+    pub(crate) fn cold_at_index(&self, seq: u32, index: u32) -> Res<Option<Ledger>> {
+        if !self.cold_first && self.find(seq).is_some() {
+            return Ok(None);
+        }
+        self.cold().at_index(seq, index)
+    }
+
+    fn cold_positions(&self, wants: impl Iterator<Item = (u32, u32)>) -> Vec<(u32, u32)> {
+        wants
+            .filter(|&(s, _)| self.cold_first || self.find(s).is_none())
+            .collect()
+    }
+
+    pub(crate) fn cold_page(
+        &self,
+        wants: impl Iterator<Item = (u32, u32)>,
+    ) -> Res<Option<Arc<crate::cold::TransactionPage>>> {
+        let cold = self.cold_positions(wants);
+        if cold.is_empty() {
+            return Ok(None);
+        }
+        self.cold().transaction_page(&cold).map(Some)
     }
 
     /// Cold ledgers holding only the asked transactions (ledger,
@@ -932,11 +1172,7 @@ impl HistoryReader {
         &self,
         wants: &[(u32, u32)],
     ) -> Res<std::collections::HashMap<u32, Ledger>> {
-        let cold: Vec<(u32, u32)> = wants
-            .iter()
-            .copied()
-            .filter(|&(s, _)| self.cold_first || self.find(s).is_none())
-            .collect();
+        let cold = self.cold_positions(wants.iter().copied());
         self.cold().transactions(&cold)
     }
 
@@ -967,22 +1203,26 @@ impl HistoryReader {
         let Some((i, s, k)) = self.find_or_refresh(seq)? else {
             return self.cold().ledger(seq, false);
         };
-        Ok(Some(self.txs_at(i, &s, k, seq)?))
+        Ok(Some(Transactions::Hot(self.frame(i, &s, k)?).into_ledger()))
     }
 
     /// Same, but only from already known segments, without rescanning the
     /// directory. Fresh ledgers not yet in the history are looked up among
     /// the store's pending ones, not by walking files on every request.
     pub fn get_txs_known(&self, seq: u32) -> Res<Option<Ledger>> {
+        Ok(self.transactions_known(seq)?.map(Transactions::into_ledger))
+    }
+
+    pub(crate) fn transactions_known(&self, seq: u32) -> Res<Option<Transactions>> {
         if self.cold_first
             && let Some(l) = self.cold().ledger(seq, false)?
         {
-            return Ok(Some(l));
+            return Ok(Some(Transactions::Owned(l)));
         }
         let Some((i, s, k)) = self.find(seq) else {
-            return self.cold().ledger(seq, false);
+            return Ok(self.cold().ledger(seq, false)?.map(Transactions::Owned));
         };
-        Ok(Some(self.txs_at(i, &s, k, seq)?))
+        Ok(Some(Transactions::Hot(self.frame(i, &s, k)?)))
     }
 
     /// A whole ledger in `Ledger::encode` serialization.
@@ -995,12 +1235,16 @@ impl HistoryReader {
         let Some((i, s, k)) = self.find_or_refresh(seq)? else {
             return Ok(self.cold().ledger(seq, true)?.map(|l| l.encode()));
         };
-        let mut l = self.txs_at(i, &s, k, seq)?;
+        let frame = self.frame(i, &s, k)?;
         let ch = self.changes(i, &s, seq)?;
         if !s.delta {
-            let frame = self.frame(i, &s, k)?;
-            return Ok(Some(assemble(&frame, Some(&ch)).map_err(corrupt)?.encode()));
+            read_changes(&ch, None).map_err(corrupt)?;
+            let mut body = Vec::with_capacity(frame.bytes.len() + ch.len());
+            body.extend_from_slice(&frame.bytes);
+            body.extend_from_slice(&ch);
+            return Ok(Some(body));
         }
+        let mut l = Transactions::Hot(frame).into_ledger();
         let prev = self.prev.as_ref().ok_or(
             "format 3 changes need the previous version of objects: reader has no state store",
         )?;
@@ -1020,7 +1264,7 @@ impl HistoryReader {
         let s = segs
             .iter()
             .find(|s| s.start == first)
-            .ok_or(format!("no segment starting at {first}"))?;
+            .ok_or_else(|| format!("no segment starting at {first}"))?;
         if s.delta {
             return Err(format!("segment {first} is already in format 3"));
         }
@@ -1100,7 +1344,9 @@ impl HistoryReader {
         };
         let mut originals = Vec::new();
         for seq in first..=last {
-            let body = self.get(seq)?.ok_or(format!("ledger {seq} not found"))?;
+            let body = self
+                .get(seq)?
+                .ok_or_else(|| format!("ledger {seq} not found"))?;
             let l = Ledger::decode(&body)?;
             let at = seq - 1;
             let (record, _) = crate::delta::encode(&l, seq, &|k| prev(k, at))?;
@@ -1136,6 +1382,7 @@ impl HistoryReader {
                 },
             })])),
             tx_cache: Mutex::new(VecDeque::new()),
+            rendered_rows: Default::default(),
             ch_cache: Mutex::new(VecDeque::new()),
             prev: self.prev.clone(),
             cold: RwLock::new(Arc::new(crate::cold::Cold::default())),
@@ -1147,7 +1394,7 @@ impl HistoryReader {
         for (i, seq) in (first..=last).enumerate() {
             let got = check
                 .get(seq)?
-                .ok_or(format!("ledger {seq} missing from the new segment"))?;
+                .ok_or_else(|| format!("ledger {seq} missing from the new segment"))?;
             if witness_core::sha512_half(&got) != originals[i] {
                 return Err(format!("ledger {seq}: differs in format 3, swap cancelled"));
             }
@@ -1250,6 +1497,150 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    #[test]
+    fn simultaneous_reads_share_one_load_and_failures_can_be_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let cache: Cache<u32> = Mutex::default();
+        let calls = AtomicUsize::new(0);
+        let start = std::sync::Barrier::new(8);
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    start.wait();
+                    let v = cached(&cache, (1, 2), 2, || {
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        Ok(42)
+                    })
+                    .unwrap();
+                    assert_eq!(*v, 42);
+                });
+            }
+        });
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(cached(&cache, (1, 3), 2, || Err("failed".into())).is_err());
+        assert_eq!(*cached(&cache, (1, 3), 2, || Ok(43)).unwrap(), 43);
+        assert_eq!(*cached(&cache, (1, 4), 2, || Ok(44)).unwrap(), 44);
+        assert_eq!(cache.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn cached_frame_checks_every_pair_before_exposing_any() {
+        let l = ledger(4);
+        let bytes = tx_frame(&l);
+        let frame = Transactions::Hot(Arc::new(TxFrame::parse(bytes.clone(), 4).unwrap()));
+        assert_eq!(frame.header(), l.header);
+        for (pos, (tx, meta)) in l.transactions.iter().enumerate() {
+            assert_eq!(frame.get(pos), Some((tx.as_slice(), meta.as_slice())));
+        }
+        assert!(frame.get(l.transactions.len()).is_none());
+        assert!(frame.get(usize::MAX).is_none());
+        assert!(TxFrame::parse(bytes.clone(), 3).is_err());
+        for end in 0..bytes.len() {
+            assert!(TxFrame::parse(bytes[..end].to_vec(), 4).is_err());
+        }
+        let mut extra = bytes.clone();
+        extra.push(0);
+        assert!(TxFrame::parse(extra, 4).is_err());
+        for offset in [
+            HEADER_LEN,
+            HEADER_LEN + 4,
+            HEADER_LEN + 8 + l.transactions[0].0.len(),
+        ] {
+            let mut bad = bytes.clone();
+            bad[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(TxFrame::parse(bad, 4).is_err());
+        }
+        let empty = TxFrame::parse(tx_frame(&ledger(5)), 5).unwrap();
+        assert!(empty.offsets.is_empty());
+    }
+
+    #[test]
+    fn shared_index_positions_match_first_occurrence_and_honor_deadlines() {
+        let mut l = ledger(4);
+        l.transactions = [2u32, 0, 2, 30]
+            .into_iter()
+            .map(|index| {
+                let mut meta = vec![0x20, 0x1c];
+                meta.extend(index.to_be_bytes());
+                (vec![1], meta)
+            })
+            .collect();
+        let frame = Arc::new(TxFrame::parse(tx_frame(&l), 4).unwrap());
+        let txs = Transactions::Hot(frame.clone());
+        {
+            let _limit = crate::limits::start(std::time::Duration::ZERO);
+            assert_eq!(txs.index_position(2).unwrap_err(), crate::limits::EXCEEDED);
+        }
+        assert!(frame.positions.get().is_none());
+        for index in [2, 0, 1, 30, u32::MAX] {
+            let expected = l
+                .transactions
+                .iter()
+                .position(|(_, m)| tx_index_of(m) == Some(index));
+            assert_eq!(txs.index_position(index).unwrap(), expected);
+        }
+        assert_eq!(frame.positions.get().unwrap(), &[1, u16::MAX, 0, u16::MAX]);
+        let _limit = crate::limits::start(std::time::Duration::ZERO);
+        assert_eq!(txs.index_position(0).unwrap_err(), crate::limits::EXCEEDED);
+    }
+
+    #[test]
+    fn id_order_is_lazy_bounded_and_retried_after_timeout() {
+        let l = ledger(4);
+        let frame = Arc::new(TxFrame::parse(tx_frame(&l), 4).unwrap());
+        let txs = Transactions::Hot(frame.clone());
+        {
+            let _deadline = crate::limits::start(std::time::Duration::ZERO);
+            assert_eq!(txs.ordered().unwrap_err(), crate::limits::EXCEEDED);
+        }
+        assert!(frame.order.get().is_none());
+        let ids = txs.ordered().unwrap();
+        assert!(ids.is_sorted());
+        for &(id, pos) in ids.iter() {
+            assert_eq!(
+                id,
+                witness_core::shamap::tx_id(&l.transactions[pos as usize].0)
+            );
+        }
+        assert_eq!(ids.as_ptr(), txs.ordered().unwrap().as_ptr());
+        let mut large = ledger(4);
+        large.transactions.resize(
+            ORDER_BYTES / std::mem::size_of::<TxPosition>() + 1,
+            (vec![1], vec![]),
+        );
+        let big = Transactions::Hot(Arc::new(TxFrame::parse(tx_frame(&large), 4).unwrap()));
+        assert!(matches!(big.ordered().unwrap(), Cow::Owned(_)));
+    }
+
+    #[test]
+    fn pending_and_writer_check_changes_before_accepting_a_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut writer = HistoryWriter::create(dir.path(), 4, 8, 1, 1, None, false).unwrap();
+        let l = ledger(4);
+        let body = l.encode();
+        let end = tx_frame(&l).len();
+        let txs = Transactions::pending(body.clone(), 4).unwrap();
+        assert_eq!(txs.header(), l.header);
+        assert_eq!(txs.into_ledger().transactions, l.transactions);
+        assert!(Transactions::pending(body.clone(), 5).is_err());
+        for n in end..body.len() {
+            assert!(Transactions::pending(body[..n].to_vec(), 4).is_err());
+        }
+        let mut extra = body.clone();
+        extra.push(0);
+        let mut bad_kind = body.clone();
+        bad_kind[end + 4 + 32] = 0;
+        for bad in [body[..end].to_vec(), extra, bad_kind] {
+            assert!(Transactions::pending(bad.clone(), 4).is_err());
+            assert!(writer.append(4, bad, None).is_err());
+            assert_eq!(writer.buffered(), 0);
+        }
+        writer.append(4, body.clone(), None).unwrap();
+        writer.finish().unwrap();
+        let reader = HistoryReader::open(dir.path()).unwrap();
+        assert_eq!(reader.get(4).unwrap().unwrap(), body);
     }
 
     #[test]

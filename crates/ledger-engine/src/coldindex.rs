@@ -15,22 +15,23 @@
 //!
 //! Building is a single pass over the cold ledgers: the header chain is
 //! checked, account lists are verified against the in-memory index before
-//! writing, and every transaction is looked up through the file after writing.
+//! writing, and every stored fingerprint, ordinal and ledger boundary is
+//! checked through the file after writing.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Value, json};
 use witness_core::sha512_half;
 
 use crate::cold::{Cold, Stamp, sync_write};
-use crate::index::{AccountId, entries};
+use crate::index::{AccountId, entry};
 use crate::state::TxPosition;
 use crate::txindex::{
-    AccountFile, AccountIndex, Posting, TxHashFile, build_account_index_v2, build_tx_index_tops,
-    top64,
+    AccountFile, AccountIndex, AccountWindows, Posting, ReadWindow, TxHashFile, pack_accounts,
+    pack_tops, top64,
 };
 
 type Res<T> = Result<T, String>;
@@ -51,6 +52,28 @@ fn names(dir: &Path, first: u32) -> [PathBuf; 4] {
     ["xtxh", "xacc", "lgr", "json"].map(|e| dir.join(format!("coldidx-{first:010}.{e}")))
 }
 
+/// Most accounts of a short partition have a single posting. Keep
+/// the first one inline until there is enough history to need a list.
+enum Positions {
+    One(Posting),
+    Many(Vec<Posting>),
+}
+
+impl Positions {
+    fn push(&mut self, p: Posting) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, p]),
+            Self::Many(v) => v.push(p),
+        }
+    }
+    fn as_slice(&self) -> &[Posting] {
+        match self {
+            Self::One(p) => std::slice::from_ref(p),
+            Self::Many(ps) => ps,
+        }
+    }
+}
+
 /// Builds an index partition for cold ledgers `first..=last` and publishes
 /// it with a manifest. Returns the manifest.
 pub fn build(dir: &Path, cold: &Cold, first: u32, last: u32) -> Res<Value> {
@@ -59,51 +82,44 @@ pub fn build(dir: &Path, cold: &Cold, first: u32, last: u32) -> Res<Value> {
     }
     let mut counts = Vec::with_capacity((last - first + 1) as usize);
     let mut tops: Vec<(u64, u32)> = Vec::new();
-    let mut postings: BTreeMap<AccountId, Vec<Posting>> = BTreeMap::new();
+    let mut postings: BTreeMap<AccountId, Positions> = BTreeMap::new();
     let mut hashes: Vec<([u8; 32], u32)> = Vec::with_capacity(counts.capacity());
     let mut parent: Option<[u8; 32]> = None;
     let mut ord = 0u32;
-    for seq in first..=last {
-        let l = cold
-            .ledger(seq, false)?
-            .ok_or(format!("ledger {seq} is not in the cold history"))?;
-        let h = l.header()?;
+    cold.scan_transactions(first, last, |seq, row, ids| {
+        let h = witness_core::ledger::LedgerHeader::parse(&row.header).map_err(corrupt)?;
         if h.sequence != seq || parent.is_some_and(|p| p != h.parent_hash) {
             return Err(format!("ledger {seq}: header chain is broken"));
         }
-        parent = Some(h.hash());
-        hashes.push((h.hash(), seq));
-        let es = entries(&l)?;
-        counts.push(es.len() as u32);
-        for e in es {
+        let hash = h.hash();
+        parent = Some(hash);
+        hashes.push((hash, seq));
+        counts.push(ids.len() as u32);
+        for (pos, (id, (tx, meta))) in ids.into_iter().zip(row.txs).enumerate() {
+            let e = entry(pos as u32, id, &tx, &meta);
             tops.push((top64(&e.id), ord));
             ord = ord
                 .checked_add(1)
                 .ok_or("more than 2^32 transactions in the partition")?;
             for a in e.accounts {
-                postings.entry(a).or_default().push((seq, e.index));
+                let p = (seq, e.index);
+                postings
+                    .entry(a)
+                    .and_modify(|list| list.push(p))
+                    .or_insert(Positions::One(p));
             }
         }
-    }
-    for v in postings.values_mut() {
-        v.sort_unstable();
-        v.dedup();
-    }
-    let txs = tops.len();
-    let xtxh = build_tx_index_tops(first, &counts, tops);
-    let xacc = build_account_index_v2(first, &counts, &postings)?;
-    // Account lists are checked against the in-memory index before writing.
-    let ai = AccountIndex::open(&xacc)?;
-    for (a, ps) in &postings {
-        if ai.postings(a)? != *ps {
-            return Err(format!(
-                "account history {} does not match",
-                hex::encode_upper(a)
-            ));
+        Ok(())
+    })?;
+    for list in postings.values_mut() {
+        if let Positions::Many(v) = list {
+            v.sort_unstable();
+            v.dedup();
         }
     }
+    let txs = tops.len();
+    let xtxh = pack_tops(first, &counts, &mut tops);
     let accounts = postings.len();
-    drop((ai, postings));
     hashes.sort_unstable();
     let mut lgr = LGR_MAGIC.to_vec();
     lgr.extend((hashes.len() as u32).to_le_bytes());
@@ -115,32 +131,25 @@ pub fn build(dir: &Path, cold: &Cold, first: u32, last: u32) -> Res<Value> {
     // Written and checked under `.new` names: a partition already published
     // under this first ledger stays intact until the new one has passed.
     let staged = ["xtxh", "xacc", "lgr"].map(|e| dir.join(format!("coldidx-{first:010}.{e}.new")));
-    let stage = || -> Res<()> {
+    let stage = || -> Res<Vec<u8>> {
         sync_write(&staged[0], &xtxh)?;
+        // Check every candidate against the original (prefix, ordinal)
+        // pairs and counts, using the same file reader as a lookup.
+        TxHashFile::open(&staged[0])?.verify(first, &counts, &tops)?;
+        drop(tops);
+        let source = || postings.iter().map(|(a, v)| (a, v.as_slice()));
+        let xacc = pack_accounts(first, &counts, source())?;
+        AccountIndex::verify(&xacc, first, &counts, source())?;
+        drop(postings);
         sync_write(&staged[1], &xacc)?;
         sync_write(&staged[2], &lgr)?;
-        // Every transaction must be found through the file before it is published.
-        let tf = TxHashFile::open(&staged[0])?;
-        for seq in first..=last {
-            let l = cold.ledger(seq, false)?.ok_or("ledger disappeared")?;
-            for (p, (tx, _)) in l.transactions.iter().enumerate() {
-                let id = witness_core::shamap::tx_id(tx);
-                if !tf.candidates(&id)?.contains(&(seq, p as u32)) {
-                    return Err(format!(
-                        "transaction {} not found in XTXH",
-                        hex::encode_upper(id)
-                    ));
-                }
-            }
-        }
-        Ok(())
+        Ok(xacc)
     };
-    if let Err(e) = stage() {
+    let xacc = stage().inspect_err(|_| {
         for p in &staged {
             let _ = fs::remove_file(p);
         }
-        return Err(e);
-    }
+    })?;
     // The old manifest goes before the files it describes are replaced, so a
     // crash between the renames leaves no partition rather than a manifest
     // that names other files.
@@ -261,10 +270,78 @@ fn pread(f: &fs::File, at: u64, len: usize) -> Res<Vec<u8>> {
     Ok(b)
 }
 
+/// Hints belong to exactly one generation of immutable index files.
+/// No misses or transaction bodies are retained here.
+#[derive(Debug, Clone, Copy)]
+struct TxHint {
+    id: [u8; 32],
+    at: Posting,
+}
+
+const HINT_BUCKETS: usize = 2048;
+
+/// Four verified positions share one lock. A one-off scan fills empty
+/// slots but mostly replaces the last one. A second use promotes a hint.
+/// Periodic front insertion ages out entries from older working sets.
+#[derive(Debug, Default)]
+struct Hints {
+    slots: [Option<TxHint>; 4],
+    misses: u8,
+}
+
+impl Hints {
+    fn get(&mut self, id: &[u8; 32]) -> Option<Posting> {
+        let i = self
+            .slots
+            .iter()
+            .position(|slot| slot.is_some_and(|h| h.id == *id))?;
+        self.slots[..=i].rotate_right(1);
+        self.slots[0].map(|h| h.at)
+    }
+    fn insert(&mut self, hint: TxHint) {
+        if self.slots.iter().flatten().any(|h| h.id == hint.id) {
+            return;
+        }
+        self.misses = self.misses.wrapping_add(1);
+        if self.slots[3].is_none() || self.misses.is_multiple_of(8) {
+            self.slots.rotate_right(1);
+            self.slots[0] = Some(hint);
+        } else {
+            self.slots[3] = Some(hint);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Windows {
+    tx: ReadWindow,
+    acc: AccountWindows,
+}
+
+/// Exact cold bounds include any marker and the remaining limit after
+/// the hot part. One generation owns all results. No filters are applied.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+struct PageKey {
+    account: AccountId,
+    lo: TxPosition,
+    hi: TxPosition,
+    forward: bool,
+    limit: usize,
+}
+
+const MAX_PAGE: usize = 1000;
+type PositionPage = (PageKey, Box<[TxPosition]>);
+
 /// Index partitions in a directory, in ascending order.
 #[derive(Debug, Default)]
 pub struct ColdIndexes {
     parts: Vec<Arc<ColdIndex>>,
+    windows: Vec<Windows>,
+    position_slots: usize,
+    positions: Mutex<Vec<PositionPage>>,
+    // Inclusive contiguous ranges for the confirmation window.
+    ranges: Vec<(u32, u32)>,
+    hints: OnceLock<Box<[Mutex<Hints>]>>,
 }
 
 impl ColdIndexes {
@@ -305,7 +382,9 @@ impl ColdIndexes {
             let known = name["coldidx-".len()..name.len() - ".json".len()]
                 .parse::<u32>()
                 .ok()
-                .and_then(|f| prev.parts.iter().find(|x| x.first == f && x.stamp == stamp));
+                .and_then(|f| prev.parts.binary_search_by_key(&f, |p| p.first).ok())
+                .map(|i| &prev.parts[i])
+                .filter(|x| x.stamp == stamp);
             if let Some(x) = known {
                 parts.push(x.clone());
                 continue;
@@ -322,7 +401,41 @@ impl ColdIndexes {
         if parts.windows(2).any(|w| w[1].first <= w[0].last) {
             return Err(corrupt("partitions overlap"));
         }
-        Ok(ColdIndexes { parts })
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        for part in &parts {
+            if let Some((_, last)) = ranges.last_mut()
+                && last.checked_add(1) == Some(part.first)
+            {
+                *last = part.last;
+            } else {
+                ranges.push((part.first, part.last));
+            }
+        }
+        // Split 2 MiB across partitions. XACC counts and short lists can
+        // use any space left after the XTXH window. Each read is lazy.
+        let budget = 2 << 20;
+        let cap = budget / parts.len().max(1);
+        let windows: Vec<_> = parts
+            .iter()
+            .map(|p| {
+                let tx = p.tx.window(cap);
+                let acc = p.acc.windows(cap - tx.len);
+                Windows { tx, acc }
+            })
+            .collect();
+        // Spare bytes can avoid walking many partitions for a repeated
+        // page. Charge the worst-case size even for shorter pages.
+        let used: usize = windows.iter().map(|w| w.tx.len + w.acc.bytes()).sum();
+        let per_page =
+            std::mem::size_of::<PositionPage>() + MAX_PAGE * std::mem::size_of::<TxPosition>();
+        Ok(ColdIndexes {
+            position_slots: ((budget - used) / per_page).min(32),
+            positions: Mutex::default(),
+            windows,
+            parts,
+            ranges,
+            hints: OnceLock::new(),
+        })
     }
 
     pub fn parts(&self) -> usize {
@@ -348,14 +461,9 @@ impl ColdIndexes {
     /// First ledger of the contiguous indexed history that reaches
     /// `end` (usually the last ledger before the hot history).
     pub fn first_contiguous_to(&self, end: u32) -> Option<u32> {
-        let mut k = self
-            .parts
-            .iter()
-            .rposition(|p| p.first <= end && end <= p.last)?;
-        while k > 0 && self.parts[k - 1].last + 1 == self.parts[k].first {
-            k -= 1;
-        }
-        Some(self.parts[k].first)
+        let i = self.ranges.partition_point(|&(_, last)| last < end);
+        let &(first, _) = self.ranges.get(i)?;
+        (first <= end).then_some(first)
     }
 
     pub fn ledger_by_hash(&self, h: &[u8; 32]) -> Res<Option<u32>> {
@@ -367,11 +475,74 @@ impl ColdIndexes {
         Ok(None)
     }
 
+    /// Read partitions on demand. The server can stop after a candidate
+    /// matches the full hash, while the index checker visits them all.
+    fn tx_partitions<'a>(
+        &'a self,
+        h: &'a [u8; 32],
+        cached: bool,
+    ) -> impl Iterator<Item = Res<Vec<Posting>>> + 'a {
+        self.parts.iter().enumerate().map(move |(i, part)| {
+            crate::limits::check()?;
+            part.tx
+                .candidates_with(h, Some(&part.acc), cached.then(|| &self.windows[i].tx))
+        })
+    }
+
+    /// Recheck the archived bytes even on a hit. Remember only a match
+    /// at the very first candidate, so a hint can never skip an earlier
+    /// collision. A changed body falls back to normal partition order.
+    pub(crate) fn locate<T>(
+        &self,
+        id: &[u8; 32],
+        mut verify: impl FnMut(Posting) -> Res<Option<T>>,
+    ) -> Res<Option<T>> {
+        if self.parts.is_empty() {
+            return Ok(None);
+        }
+        crate::limits::check()?;
+        let bucket = top64(id) as usize % HINT_BUCKETS;
+        let hint = self.hints.get().and_then(|all| {
+            all[bucket]
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(id)
+        });
+        if let Some(at) = hint
+            && let Some(found) = verify(at)?
+        {
+            return Ok(Some(found));
+        }
+
+        let mut first = true;
+        for positions in self.tx_partitions(id, true) {
+            for at in positions? {
+                crate::limits::check()?;
+                if Some(at) != hint
+                    && let Some(found) = verify(at)?
+                {
+                    if first {
+                        let all = self
+                            .hints
+                            .get_or_init(|| (0..HINT_BUCKETS).map(|_| Mutex::default()).collect());
+                        all[bucket]
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .insert(TxHint { id: *id, at });
+                    }
+                    return Ok(Some(found));
+                }
+                first = false;
+            }
+        }
+        Ok(None)
+    }
+
     /// Candidates (ledger, position) for a transaction hash.
     pub fn tx_candidates(&self, h: &[u8; 32]) -> Res<Vec<(u32, u32)>> {
         let mut out = Vec::new();
-        for p in &self.parts {
-            out.extend(p.tx.candidates(h)?);
+        for candidates in self.tx_partitions(h, false) {
+            out.extend(candidates?);
         }
         Ok(out)
     }
@@ -386,13 +557,70 @@ impl ColdIndexes {
         forward: bool,
         limit: usize,
     ) -> Res<Vec<TxPosition>> {
-        let mut out = Vec::new();
-        let parts: Box<dyn Iterator<Item = &Arc<ColdIndex>>> = if forward {
-            Box::new(self.parts.iter())
-        } else {
-            Box::new(self.parts.iter().rev())
+        self.account_range(account, lo, hi, forward, limit, false)
+    }
+
+    pub(crate) fn account_page(
+        &self,
+        account: &AccountId,
+        lo: TxPosition,
+        hi: TxPosition,
+        forward: bool,
+        limit: usize,
+    ) -> Res<Vec<TxPosition>> {
+        crate::limits::check()?;
+        let read = || self.account_range(account, lo, hi, forward, limit, true);
+        if self.position_slots == 0 || lo.ledger >= hi.ledger || !(8..=MAX_PAGE).contains(&limit) {
+            return read();
+        }
+        let key = PageKey {
+            account: *account,
+            lo,
+            hi,
+            forward,
+            limit,
         };
-        for p in parts {
+        let lock = || self.positions.lock().unwrap_or_else(|p| p.into_inner());
+        {
+            let mut pages = lock();
+            if let Some(i) = pages.iter().position(|p| p.0 == key) {
+                pages[..=i].rotate_right(1);
+                return Ok(pages[0].1.to_vec());
+            }
+        }
+        let result = read()?;
+        if result.len() >= 8 {
+            let mut pages = lock();
+            if !pages.iter().any(|p| p.0 == key) {
+                if pages.is_empty() {
+                    pages.reserve_exact(self.position_slots);
+                } else if pages.len() == self.position_slots {
+                    pages.pop();
+                }
+                pages.insert(0, (key, result.as_slice().into()));
+            }
+        }
+        Ok(result)
+    }
+
+    fn account_range(
+        &self,
+        account: &AccountId,
+        lo: TxPosition,
+        hi: TxPosition,
+        forward: bool,
+        limit: usize,
+        cached: bool,
+    ) -> Res<Vec<TxPosition>> {
+        let mut out = Vec::new();
+        let from = self.parts.partition_point(|p| p.last < lo.ledger);
+        let to = self.parts.partition_point(|p| p.first <= hi.ledger);
+        let Some(parts) = self.parts.get(from..to) else {
+            return Ok(out);
+        };
+        for i in 0..parts.len() {
+            let k = if forward { i } else { parts.len() - 1 - i };
+            let p = &parts[k];
             if out.len() >= limit {
                 break;
             }
@@ -408,12 +636,13 @@ impl ColdIndexes {
             if a > b {
                 continue;
             }
-            let got = p.acc.range(
+            let got = p.acc.range_with(
                 account,
                 (a.ledger, a.index),
                 (b.ledger, b.index),
                 limit - out.len(),
                 !forward,
+                cached.then(|| &self.windows[from + k].acc),
             )?;
             out.extend(
                 got.into_iter()
@@ -478,6 +707,136 @@ mod tests {
         }
         assert_eq!(ix.ledger_by_hash(&[7; 32]).unwrap(), None);
         assert!(build(dir.path(), &cold, 99, 105).is_err());
+    }
+
+    #[test]
+    fn scans_preserve_reused_hints_and_retire_unused_ones() {
+        let mut hints = Hints::default();
+        for i in 0..32u8 {
+            hints.insert(TxHint {
+                id: [i; 32],
+                at: (i as u32, 1),
+            });
+            assert_eq!(hints.get(&[0; 32]), Some((0, 1)));
+        }
+        assert!(hints.get(&[1; 32]).is_none());
+        assert_eq!(hints.get(&[31; 32]), Some((31, 1)));
+        for i in 32..80u8 {
+            hints.insert(TxHint {
+                id: [i; 32],
+                at: (i as u32, 1),
+            });
+        }
+        assert!(hints.get(&[0; 32]).is_none());
+    }
+
+    #[test]
+    fn repeated_account_pages_match_exact_ranges_and_expire_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledgers = crate::cold::tests::chain_with_txs(900, 16);
+        write(dir.path(), &ledgers, Kinds::Explicit).unwrap();
+        let cold = Cold::open(dir.path()).unwrap();
+        build(dir.path(), &cold, 900, 915).unwrap();
+        let mut ix = ColdIndexes::open(dir.path()).unwrap();
+        // Supply a nonempty account directory for the synthetic ledgers.
+        let account = [4; 20];
+        let counts: Vec<_> = ledgers
+            .iter()
+            .map(|l| l.transactions.len() as u32)
+            .collect();
+        let map = BTreeMap::from([(account, (900..916).map(|l| (l, 0)).collect())]);
+        let path = dir.path().join("sample.xacc");
+        fs::write(
+            &path,
+            crate::txindex::build_account_index_v2(900, &counts, &map).unwrap(),
+        )
+        .unwrap();
+        let part = Arc::get_mut(&mut ix.parts[0]).unwrap();
+        part.acc = AccountFile::open(&path).unwrap();
+        ix.windows[0].acc = part.acc.windows(4096);
+        assert_eq!(ix.position_slots, 32);
+        ix.position_slots = 2;
+        let lo = TxPosition {
+            ledger: 900,
+            index: 0,
+        };
+        let hi = TxPosition {
+            ledger: 915,
+            index: 0,
+        };
+        for forward in [true, false] {
+            for limit in [8, 9, 5, 1001] {
+                for start in [lo, TxPosition { index: 1, ..lo }] {
+                    let expected = ix.account_tx(&account, start, hi, forward, limit).unwrap();
+                    for _ in 0..2 {
+                        assert_eq!(
+                            ix.account_page(&account, start, hi, forward, limit)
+                                .unwrap(),
+                            expected
+                        );
+                        assert!(
+                            ix.account_page(&[5; 20], start, hi, forward, limit)
+                                .unwrap()
+                                .is_empty()
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(ix.positions.lock().unwrap().len(), 2);
+        let fresh = ColdIndexes::open_with(dir.path(), &ix).unwrap();
+        assert!(fresh.positions.lock().unwrap().is_empty());
+        let _d = crate::limits::start(std::time::Duration::ZERO);
+        assert_eq!(
+            ix.account_page(&account, lo, hi, false, 9).unwrap_err(),
+            crate::limits::EXCEEDED
+        );
+    }
+
+    #[test]
+    fn location_hints_recheck_candidates_and_expire_with_the_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledgers = crate::cold::tests::chain_with_txs(900, 6);
+        write(dir.path(), &ledgers, Kinds::Explicit).unwrap();
+        let cold = Cold::open(dir.path()).unwrap();
+        build(dir.path(), &cold, 900, 901).unwrap();
+        build(dir.path(), &cold, 904, 905).unwrap();
+        let ix = ColdIndexes::open(dir.path()).unwrap();
+        assert_eq!(ix.first_contiguous_to(901), Some(900));
+        assert_eq!(ix.first_contiguous_to(902), None);
+        assert_eq!(ix.first_contiguous_to(905), Some(904));
+        let id = witness_core::shamap::tx_id(&ledgers[4].transactions[0].0);
+        let at = (904, 0);
+        assert_eq!(ix.locate(&id, |p| Ok(Some(p))).unwrap(), Some(at));
+        let mut visits = 0;
+        let got = ix
+            .locate(&id, |p| {
+                visits += 1;
+                assert_eq!(p, at);
+                Ok(None::<Posting>)
+            })
+            .unwrap();
+        assert_eq!(got, None);
+        assert_eq!(visits, 1);
+        {
+            let _d = crate::limits::start(std::time::Duration::ZERO);
+            assert_eq!(
+                ix.locate(&id, |p| Ok(Some(p))).unwrap_err(),
+                crate::limits::EXCEEDED
+            );
+        }
+        let mut same_slot = id;
+        same_slot[31] ^= 1;
+        assert_eq!(
+            ix.locate(&same_slot, |_| Ok(None::<Posting>)).unwrap(),
+            None
+        );
+        build(dir.path(), &cold, 902, 903).unwrap();
+        let fresh = ColdIndexes::open_with(dir.path(), &ix).unwrap();
+        assert!(fresh.hints.get().is_none());
+        assert_eq!(fresh.first_contiguous_to(905), Some(900));
+        assert_eq!(fresh.tx_candidates(&id).unwrap(), vec![at]);
+        assert_eq!(fresh.locate(&id, |p| Ok(Some(p))).unwrap(), Some(at));
     }
 
     #[test]

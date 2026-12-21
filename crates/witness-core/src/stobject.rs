@@ -210,7 +210,33 @@ fn pathset_len(buf: &[u8], start: usize) -> Result<usize, Error> {
 
 /// Splits an object into fields in their original order.
 pub fn fields(buf: &[u8]) -> Result<Vec<Field<'_>>, Error> {
-    let (out, _) = sequence(buf, 0, None, 0, false)?;
+    collect(buf, false)
+}
+
+/// Visit each field and its enclosing field IDs in a single checked pass.
+/// Children precede their parent. Top-level fields have an empty path.
+/// Discard any collected results if validation fails.
+pub fn visit<'a>(buf: &'a [u8], f: impl FnMut(&[FieldId], Field<'a>)) -> Result<(), Error> {
+    walk(buf, false, f)
+}
+
+fn walk<'a>(
+    buf: &'a [u8],
+    array: bool,
+    mut f: impl FnMut(&[FieldId], Field<'a>),
+) -> Result<(), Error> {
+    let mut path = [FieldId::new(0, 0); MAX_DEPTH + 1];
+    sequence(buf, 0, None, 0, array, &mut path, &mut f)?;
+    Ok(())
+}
+
+fn collect(buf: &[u8], array: bool) -> Result<Vec<Field<'_>>, Error> {
+    let mut out = Vec::new();
+    walk(buf, array, |path, field| {
+        if path.is_empty() {
+            out.push(field);
+        }
+    })?;
     Ok(out)
 }
 
@@ -251,8 +277,7 @@ pub fn canonical_fields(buf: &[u8]) -> Result<Vec<Field<'_>>, Error> {
 /// field names it (as in XRPLA's `wire.cpp` and STArray in xrpld). An
 /// element's value is its fields without the end marker.
 pub fn items(buf: &[u8]) -> Result<Vec<Field<'_>>, Error> {
-    let (out, _) = sequence(buf, 0, None, 0, true)?;
-    Ok(out)
+    collect(buf, true)
 }
 
 /// Nesting depth limit for objects and arrays. xrpld uses 10 (`STVar`); this
@@ -329,31 +354,32 @@ pub fn extent(buf: &[u8], at: usize, type_code: u16) -> Result<Option<(usize, us
 }
 
 /// Fields from `at` up to the end marker `stop` (not including it) or to the end of the buffer.
-/// Returns the fields and the offset right after the marker.
-fn sequence(
-    buf: &[u8],
+/// Returns the offset right after the marker.
+fn sequence<'a>(
+    buf: &'a [u8],
     mut at: usize,
     stop: Option<u8>,
     depth: usize,
     in_array: bool,
-) -> Result<(Vec<Field<'_>>, usize), Error> {
+    path: &mut [FieldId; MAX_DEPTH + 1],
+    visit: &mut impl FnMut(&[FieldId], Field<'a>),
+) -> Result<usize, Error> {
     if depth > MAX_DEPTH {
         return Err(Error::Malformed(format!(
             "nesting deeper than {MAX_DEPTH} at offset {at}"
         )));
     }
-    let mut out = Vec::new();
     loop {
         if at >= buf.len() {
             return match stop {
-                None => Ok((out, at)),
+                None => Ok(at),
                 Some(_) => Err(Error::Truncated { at }),
             };
         }
         if let Some(m) = stop
             && buf[at] == m
         {
-            return Ok((out, at + 1));
+            return Ok(at + 1);
         }
         if buf[at] == OBJECT_END || buf[at] == ARRAY_END {
             return Err(Error::Malformed(format!("stray end marker at offset {at}")));
@@ -361,51 +387,46 @@ fn sequence(
         let start = at;
         let (type_code, field_code, after_head) = head(buf, at)?;
         at = after_head;
-        if in_array {
-            let (_, after) = sequence(buf, at, Some(OBJECT_END), depth + 1, false)?;
-            out.push(Field {
-                id: FieldId::new(type_code, field_code),
-                value: &buf[at..after - 1],
-                raw: &buf[start..after],
-            });
-            at = after;
-            continue;
-        }
-        let (value_at, len) = match extent(buf, at, type_code)? {
-            Some(x) => x,
-            None => match type_code {
-                types::OBJECT | types::ARRAY => {
-                    let marker = if type_code == types::OBJECT {
-                        OBJECT_END
-                    } else {
-                        ARRAY_END
-                    };
-                    let (_, after) =
-                        sequence(buf, at, Some(marker), depth + 1, type_code == types::ARRAY)?;
-                    // The value excludes the end marker; the whole field includes it.
-                    out.push(Field {
-                        id: FieldId::new(type_code, field_code),
-                        value: &buf[at..after - 1],
-                        raw: &buf[start..after],
-                    });
-                    at = after;
-                    continue;
-                }
-                _ => {
-                    return Err(Error::UnsupportedType {
-                        at: start,
-                        type_code,
-                    });
-                }
-            },
+        // Array entries always contain an object regardless of the field
+        // naming it. The value excludes the end marker, raw includes it.
+        let nested = if in_array || type_code == types::OBJECT {
+            Some(OBJECT_END)
+        } else if type_code == types::ARRAY {
+            Some(ARRAY_END)
+        } else {
+            None
         };
-        let value = take(buf, value_at, len)?;
-        at = value_at + len;
-        out.push(Field {
-            id: FieldId::new(type_code, field_code),
-            value,
-            raw: &buf[start..at],
-        });
+        let value = if let Some(marker) = nested {
+            path[depth] = FieldId::new(type_code, field_code);
+            let after = sequence(
+                buf,
+                at,
+                Some(marker),
+                depth + 1,
+                marker == ARRAY_END,
+                path,
+                visit,
+            )?;
+            let value = &buf[at..after - 1];
+            at = after;
+            value
+        } else {
+            let (value_at, len) = extent(buf, at, type_code)?.ok_or(Error::UnsupportedType {
+                at: start,
+                type_code,
+            })?;
+            let value = take(buf, value_at, len)?;
+            at = value_at + len;
+            value
+        };
+        visit(
+            &path[..depth],
+            Field {
+                id: FieldId::new(type_code, field_code),
+                value,
+                raw: &buf[start..at],
+            },
+        );
     }
 }
 
@@ -509,6 +530,34 @@ mod tests {
         // Large codes in order: Signature, then MasterSignature.
         let large = [0x76, 0x01, 0xAA, 0x70, 0x12, 0x01, 0xBB];
         assert!(canonical_fields(&large).is_ok());
+    }
+
+    #[test]
+    fn visitor_reports_nested_slices_in_wire_order() {
+        let bytes = [
+            0xF8, 0xE3, 0x22, 0, 0, 0, 1, OBJECT_END, ARRAY_END, 0x12, 0, 0,
+        ];
+        let mut seen = Vec::new();
+        visit(&bytes, |path, field| seen.push((path.to_vec(), field))).unwrap();
+        assert_eq!(
+            seen.iter().map(|(path, _)| path.len()).collect::<Vec<_>>(),
+            [2, 1, 0, 0]
+        );
+        assert_eq!(
+            seen[0].0,
+            [
+                FieldId::new(types::ARRAY, 8),
+                FieldId::new(types::OBJECT, 3)
+            ]
+        );
+        assert_eq!(seen[1].0, [FieldId::new(types::ARRAY, 8)]);
+        let top = fields(&bytes).unwrap();
+        assert_eq!(top, [seen[2].1, seen[3].1]);
+        assert_eq!(children(&top[0]).unwrap(), [seen[1].1]);
+        assert_eq!(children(&seen[1].1).unwrap(), [seen[0].1]);
+        for end in 1..9 {
+            assert!(visit(&bytes[..end], |_, _| {}).is_err());
+        }
     }
 
     #[test]

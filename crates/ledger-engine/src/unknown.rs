@@ -16,6 +16,7 @@
 //!   validator majority that the table does not have. A majority holds for
 //!   two weeks before the amendment is enabled, so this is the early warning.
 
+use std::cell::LazyCell;
 use std::collections::BTreeSet;
 
 use witness_core::stobject::{self, Field, FieldId, types};
@@ -27,7 +28,6 @@ use crate::xrpl_json::{Definitions, definitions};
 const LEDGER_ENTRY_TYPE: FieldId = FieldId::new(types::UINT16, 1);
 const TRANSACTION_TYPE: FieldId = FieldId::new(types::UINT16, 2);
 const TRANSACTION_RESULT: FieldId = FieldId::new(types::UINT8, 3);
-const AMENDMENTS: FieldId = FieldId::new(types::VECTOR256, 3);
 const MAJORITIES: FieldId = FieldId::new(types::ARRAY, 16);
 const AMENDMENT: FieldId = FieldId::new(types::HASH256, 19);
 
@@ -40,53 +40,41 @@ pub fn amendments_key() -> [u8; 32] {
 /// transaction of a ledger, and one line about it is enough.
 const MAX_FINDINGS: usize = 20;
 
-fn check(d: &Definitions, f: &Field<'_>, at: &str, out: &mut BTreeSet<String>) {
+fn check(d: &Definitions, f: &Field<'_>, out: &mut BTreeSet<String>) {
     let id = f.id;
     if !d.knows_field(id.type_code, id.field_code) {
-        out.insert(format!("field {}:{} in {at}", id.type_code, id.field_code));
+        out.insert(format!("field {}:{}", id.type_code, id.field_code));
     }
     let code16 = || <[u8; 2]>::try_from(f.value).ok().map(u16::from_be_bytes);
     if id == TRANSACTION_TYPE
         && let Some(c) = code16()
         && d.transaction_type(c).is_none()
     {
-        out.insert(format!("transaction type {c} in {at}"));
+        out.insert(format!("transaction type {c}"));
     }
     if id == LEDGER_ENTRY_TYPE
         && let Some(c) = code16()
         && d.ledger_entry_type(c).is_none()
     {
-        out.insert(format!("ledger entry type {c} in {at}"));
+        out.insert(format!("ledger entry type {c}"));
     }
     if id == TRANSACTION_RESULT
         && let [c] = f.value
         && d.result(i32::from(*c)).is_none()
     {
-        out.insert(format!("transaction result {c} in {at}"));
+        out.insert(format!("transaction result {c}"));
     }
 }
 
-fn walk(d: &Definitions, buf: &[u8], array: bool, at: &str, out: &mut BTreeSet<String>) {
-    let parsed = if array {
-        stobject::items(buf)
-    } else {
-        stobject::fields(buf)
-    };
-    let fs = match parsed {
-        Ok(fs) => fs,
-        // An unknown type code: its length is unknown, nothing after it can be read.
-        Err(e) => {
-            out.insert(format!("cannot read {at}: {e}"));
-            return;
-        }
-    };
-    for f in &fs {
-        check(d, f, at, out);
-        match f.id.type_code {
-            types::OBJECT => walk(d, f.value, false, at, out),
-            types::ARRAY => walk(d, f.value, true, at, out),
-            _ => {}
-        }
+fn walk(d: &Definitions, buf: &[u8], at: impl FnOnce() -> String, out: &mut BTreeSet<String>) {
+    // Only format a location (including a transaction hash) for a
+    // finding. A failed parse reports the error without partial results.
+    let mut found = BTreeSet::new();
+    if let Err(e) = stobject::visit(buf, |_, f| check(d, &f, &mut found)) {
+        out.insert(format!("cannot read {}: {e}", at()));
+    } else if !found.is_empty() {
+        let at = at();
+        out.extend(found.into_iter().map(|reason| format!("{reason} in {at}")));
     }
 }
 
@@ -96,9 +84,9 @@ pub fn scan(ledger: &Ledger) -> Vec<String> {
     let d = definitions();
     let mut out = BTreeSet::new();
     for (tx, meta) in &ledger.transactions {
-        let h = hex::encode_upper(tx_id(tx));
-        walk(d, tx, false, &format!("transaction {h}"), &mut out);
-        walk(d, meta, false, &format!("metadata of {h}"), &mut out);
+        let h = LazyCell::new(|| crate::xrpl_json::hex_upper(&tx_id(tx)));
+        walk(d, tx, || format!("transaction {}", *h), &mut out);
+        walk(d, meta, || format!("metadata of {}", *h), &mut out);
         if out.len() >= MAX_FINDINGS {
             break;
         }
@@ -108,8 +96,12 @@ pub fn scan(ledger: &Ledger) -> Vec<String> {
             break;
         }
         if !c.data.is_empty() {
-            let at = format!("object {}", hex::encode_upper(c.key));
-            walk(d, &c.data, false, &at, &mut out);
+            walk(
+                d,
+                &c.data,
+                || format!("object {}", hex::encode_upper(c.key)),
+                &mut out,
+            );
         }
     }
     out.into_iter().take(MAX_FINDINGS).collect()
@@ -118,16 +110,13 @@ pub fn scan(ledger: &Ledger) -> Vec<String> {
 /// Amendments in the Amendments object (its binary) that the table does not
 /// have: enabled ones, and ones with a validator majority, as hex IDs.
 pub fn amendments(object: &[u8]) -> Result<(Vec<String>, Vec<String>), String> {
-    let known: BTreeSet<[u8; 32]> = crate::amendments::AMENDMENTS
-        .iter()
-        .map(|(name, _)| sha512_half(name.as_bytes()))
-        .collect();
     let unknown = |id: &[u8]| -> Option<String> {
         let id: [u8; 32] = id.try_into().ok()?;
-        (!known.contains(&id)).then(|| hex::encode_upper(id))
+        (!crate::amendments::FEATURES.iter().any(|f| f.id == id))
+            .then(|| crate::xrpl_json::hex_upper(&id))
     };
     let fs = stobject::fields(object).map_err(|e| format!("Amendments object: {e}"))?;
-    let enabled = stobject::find(&fs, AMENDMENTS)
+    let enabled = stobject::find(&fs, witness_core::stobject::fields::AMENDMENTS)
         .map(|v| v.chunks(32).filter_map(unknown).collect())
         .unwrap_or_default();
     let mut majority = Vec::new();

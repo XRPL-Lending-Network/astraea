@@ -28,7 +28,11 @@ The metrics listener is a small HTTP/1.1 server of its own. It answers `GET /met
 
 The process runs on Tokio's multi-threaded runtime (`#[tokio::main]`), and HTTP is axum 0.8 with only HTTP/1 enabled. Astraea doesn't terminate TLS.
 
-Accepting connections, reading requests and writing answers happen on the async runtime. The handlers themselves are synchronous (fjall and zstd are blocking), so every request that reads data runs on Tokio's blocking pool through `spawn_blocking`. So do forwarded requests, `submit` and `simulate`, the `ledger` part of `subscribe`, the `/health` check, and publishing to subscribers.
+The async runtime accepts connections, reads requests and writes answers. The handlers use blocking storage and decompression. Each door starts reader threads on demand for ordinary local requests. The server hands an admitted request to an idle reader or starts a new one. It keeps no separate backlog of reads. Once the handler finishes, the reader makes itself available before releasing the request slot. A disconnect cannot free the slot while the work is still running.
+
+The own and public doors have separate groups of up to 32 dedicated readers. The [request slots](#request-slots) still control how many requests may run. A reader retires after ten idle seconds. If all dedicated readers are busy, any additional admitted reads use Tokio's blocking pool. Proofs, forwarded requests, `submit`, `simulate`, the `ledger` part of `subscribe`, the `/health` check and publishing to subscribers also use the blocking pool.
+
+HTTP and WebSocket handlers can share the history reader's [rendered transaction rows](rpc.md#transaction-reads). Request IDs, the response envelope, warnings, access checks and deadlines belong to the current request. A cache hit still consumes a request slot and the usual public request weight.
 
 ## Request slots
 
@@ -44,7 +48,7 @@ A request waits for a read or forward slot for at most 5 seconds on the own door
 
 ## Time limit
 
-A blocking thread can't be stopped from outside, so a request stops itself. Before calling the handler the server sets a deadline for the thread: 10 seconds on the own door, 5 on the public door. The loops whose length the client controls (owner directory pages, cold index partitions, the transactions of a page or a ledger) call `limits::check`. Past the deadline the request ends with `tooBusy` and the message "The request took too long. Ask for less: a smaller limit or a narrower ledger range." Threads that read cold blocks for a request take its deadline with them.
+A blocking thread can't be stopped from outside, so a request stops itself. Before calling the handler the server sets a deadline for the thread: 10 seconds on the own door, 5 on the public door. The loops whose length the client controls (owner directory pages, cold index partitions, the transactions of a page or a ledger) call `limits::check`. Past the deadline the request ends with `tooBusy` and the message "The request took too long. Ask for less: a smaller limit or a narrower ledger range." Threads that read cold blocks or batches of state objects for a request take its deadline with them. They share a process-wide limit on helper threads. A caller with no helpers available reads the data itself.
 
 The deadline covers requests answered from our own data. Forwarded requests have the forwarder's limits instead: `--forward-timeout` per node and 8 seconds over all nodes. There is no HTTP-level timeout on a connection.
 
@@ -56,7 +60,7 @@ A `POST /` goes through these steps:
 2. The body is parsed as a JSON object. Anything else gets `400` with a plain-text message.
 3. `method` and the first element of `params` are read, and the request is counted against the client's budget with its weight. Over budget, the answer is `slowDown`.
 4. The request is dispatched (see [RPC subsystem](rpc.md)) and the answer is built: `result` with `status`, plus a `warnings` entry that says this is an Astraea server. Errors go inside `result`, as in Clio.
-5. The response bytes are counted against the client's byte budget.
+5. The HTTP envelope takes ownership of the local result, including any preformatted arrays. The response bytes are counted against the client's byte budget.
 
 The answer carries `Cache-Control: public, max-age=86400, immutable` when it can never change (a transaction, or a ledger named by sequence or hash) and `no-store` otherwise.
 
@@ -102,7 +106,7 @@ Behind a proxy every request comes from the proxy's address. Only for a peer in 
 
 `subscribe` and `unsubscribe` work only over WebSocket. The streams are `ledger`, `transactions`, `book_changes`, `validations` and `manifests`, plus transactions per account through `accounts` (at most 10,000 in one request). `transactions_proposed`, `accounts_proposed` and `books` get `notSupported`.
 
-One task, `subs::run`, checks every 250 ms whether a new ledger was confirmed. For each new ledger it publishes, in order, `ledgerClosed`, then the transactions by `TransactionIndex`, then `bookChanges`. An account gets a transaction when it is among the affected accounts, the same set as `account_tx`. Each message is built once per API version and copied to every session that wants it. When publishing falls more than 256 ledgers behind, it skips ahead and publishes only the last 256. With no subscribers it only tracks the tip, so a new subscriber doesn't get old ledgers. `subscribe` with `ledger` answers with the latest ledger, and `ledgerClosed` messages start with the next one.
+One task, `subs::run`, checks every 250 ms whether a new ledger was confirmed. For each new ledger it publishes, in order, `ledgerClosed`, then the transactions by `TransactionIndex`, then `bookChanges`. An account gets a transaction when it is among the affected accounts, the same set as `account_tx`. Each transaction message is built once per requested API version. The session queues share immutable UTF-8 bytes until the last receiver releases them. Each session keeps its own queue and subscription state. When publishing falls more than 256 ledgers behind, it skips ahead and publishes only the last 256. With no subscribers it only tracks the tip, so a new subscriber doesn't get old ledgers. `subscribe` with `ledger` answers with the latest ledger, and `ledgerClosed` messages start with the next one.
 
 `validations` and `manifests` come from the nodes' streams that the Proof Engine listens to anyway. They are passed on as received. A message that two nodes both send goes out once.
 

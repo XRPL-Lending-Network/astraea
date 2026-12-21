@@ -349,30 +349,25 @@ impl Engine {
                 )
             })?;
         let not_found = || err("txnNotFound", 29, "Transaction not found.");
-        let (seq, pos) = match self.state.tx_location(&id).map_err(internal)? {
-            Some(at) => at,
-            None => self.cold_tx(&id)?.ok_or_else(not_found)?,
-        };
+        let at = self.locate_tx(&id)?.ok_or_else(not_found)?;
+        let (seq, pos) = (at.seq, at.pos);
         let (min, max) = self.range()?;
         if seq < min || seq > max {
             return Err(not_found());
         }
-        let l = self.ledger_txs(seq)?;
-        let leaves: Vec<([u8; 32], [u8; 32])> = l
-            .transactions
-            .iter()
-            .map(|(t, m)| {
-                let k = tx_id(t);
-                (k, tx_leaf_hash(t, m, &k))
-            })
-            .collect();
+        let l = self.transactions(seq)?;
+        let mut leaves = Vec::with_capacity(l.iter().len());
+        for (tx, meta) in l.iter() {
+            crate::limits::check_rpc()?;
+            let k = tx_id(tx);
+            leaves.push((k, tx_leaf_hash(tx, meta, &k)));
+        }
         let path = prove(&leaves, &id)
             .ok_or_else(|| internal("could not build the transaction path".into()))?;
         let (tx, meta) = l
-            .transactions
             .get(pos as usize)
             .ok_or_else(|| internal("no transaction at this position".into()))?;
-        let proof = TxProof::new(&l.header, tx, meta, &path);
+        let proof = TxProof::new(l.header(), tx, meta, &path);
         let (b, anchor) = self.bundle(seq, vec![proof], Vec::new())?;
         self.answer(
             b,

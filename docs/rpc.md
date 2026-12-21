@@ -7,6 +7,7 @@ All of it lives in `crates/ledger-engine/src`. The main files:
 | File | Role |
 |---|---|
 | `server.rs` | reads requests, picks local or forwarded, builds the response |
+| `server/readers.rs` | runs ordinary local reads on reusable threads within the request slots |
 | `api.rs` | `Engine`, `Engine::handle` (the method dispatch), `RpcError` and shared parsing helpers |
 | `owned.rs`, `nft.rs`, `proof.rs` | more handlers, as further `impl Engine` blocks |
 | `selector.rs` | object key from `ledger_entry` and `proof_entry` params |
@@ -15,6 +16,7 @@ All of it lives in `crates/ledger-engine/src`. The main files:
 | `limits.rs` | the time limit of one request |
 | `guard.rs` | per-client limits and request weights |
 | `xrpl_json.rs` | binary objects and transactions as JSON, as xrpld writes them |
+| `rowcache.rs` | bounded reuse of rendered transaction fields and page elements |
 | `ter.rs` | transaction result codes and messages for stream messages |
 
 ## From the wire to a handler
@@ -33,13 +35,13 @@ Everything else goes to `call`. It decides, in this order:
 3. If `forward::forwarded` says so, the request goes to a node. Without a forwarder it gets `unknownCmd`.
 4. The rest is answered locally by `call_own`.
 
-`call_own` takes a request slot, runs the handler on a blocking thread with `tokio::task::spawn_blocking`, and starts the time limit on that thread with `limits::start` just before it calls `Engine::handle`. For `server_info`, `call` then adds `load_factor` and `rippled_version` from the node's last `server_info` (`forward::node_info`), without waiting for the node.
+`call_own` takes a request slot and passes it to the synchronous handler. Ordinary local reads run on a [reusable reader](web-server.md#runtime). Proofs and reads beyond the dedicated thread limit use Tokio's blocking pool. Both paths set the request deadline on the executing thread immediately before calling `Engine::handle`. For `server_info`, `call` then adds `load_factor` and `rippled_version` from the node's last `server_info` (`forward::node_info`), without waiting for the node.
 
 ## The method dispatch
 
 `Engine::handle(method, params)` in `api.rs` is the one place where a method name meets its handler. It is a `match` on the name. Each arm calls a method on `Engine` that takes the params as `&Map<String, Value>` and returns `Res<Map<String, Value>>`, which is `Result<Map<String, Value>, RpcError>`. A name with no arm gets `unknownCmd`.
 
-Before the match, `handle` reads the API version with `api::api_version`. A missing or null `api_version` is 2. Values 1 and 2 are accepted, as a number or a string. Anything else gets `invalid_API_version` (code 6000), for every method. The handlers whose answer differs between versions take the version as a second argument, for example `ledger_rpc(p, api)` and `account_tx(p, api)`. The others ignore it.
+Before the match, `handle` reads the API version with `api::api_version`. A missing or null `api_version` is 2. The accepted values are the integers 1 and 2. Anything else gets `invalid_API_version` (code 6000), for every method. The handlers whose answer differs between versions take the version as a second argument, for example `ledger_rpc(p, api)` and `account_tx(p, api)`. The others ignore it.
 
 Handlers read params straight from the map. `api.rs` has helpers for the common cases, and they return the errors Clio returns:
 
@@ -50,6 +52,34 @@ Handlers read params straight from the map. `api.rs` has helpers for the common 
 - `Engine::resolve_state` and `Engine::resolve_old_state`: the same for methods that read state, which exists only from the state snapshot on (or where the old-state index covers it).
 
 The handler returns only its fields. `server.rs` adds `status`, the `warnings` entry with id 2001, and on WebSocket `id`, `api_version` and `type`.
+
+## Transaction reads
+
+For `tx` by hash, a cold index match is a candidate. The server reads that position and compares the full transaction ID before using the bytes. A CTID names the ledger, the metadata's `TransactionIndex` and the network. The index can differ from the position in the history file. A shared hot frame can map a metadata index to its first storage position. A sparse or oversized index still works through the scan path. A page of `account_tx` checks its positions against the metadata, applies filters after paging and keeps the marker of the unfiltered page.
+
+For a list of transaction IDs, the cold reader checks the block and reads only the IDs, hashing transaction bytes when a part has no ID table. It skips metadata expansion. A previous complete list can serve a cold RPC request only if the same ledger passed the header check in this open, sealed pool. The hot reader can reuse the sorted list on subsequent requests for the same frame.
+
+For a network response, `rawjson::Array` writes one row at a time into the response array. Binary ledger rows write hex directly after checking the fields. A flat API v1 transaction can write its fields to the response map while leaving metadata in serialized form. JSON expansion keeps the value-based path for synthetic NFT and MPT fields. A direct call to `Engine::handle` outside `rawjson::with` still returns ordinary JSON values.
+
+Repeated account pages may reuse decoded input bytes for the same ordered cold positions while all source segments remain open. A page containing missing positions is never admitted. The account index can reuse the positions for identical bounds, account, direction and remaining limit within the same index generation. The caller still checks the ledger header and the metadata index for each requested transaction.
+
+Each history reader has a lazy cache of rendered rows. A scan records small position hints on first use. A second visit may admit an entry. Each of 256 buckets can hold 32 entries and 48 KiB, for up to 12 MiB of entries plus table and allocator overhead. A full bucket or one using more than seven eighths of its byte allowance admits only one in four eligible misses. This protects useful rows from a cyclic scan slightly larger than the cache. Hits are always checked. Rendering happens outside the bucket lock. Oversized entries and failed renders are discarded.
+
+Position hints select a bucket and guide admission. Reuse requires the same complete ledger header, transaction bytes, metadata bytes, network, API version, position and response shape. Header-only replies, JSON account rows, expanded ledger rows, and the two JSON fields of a single API v2 transaction use distinct entries. Binary and JSON headers are separate. A ledger with a diff skips the header-only path. Ledger rows with `owner_funds` always use the state-aware path. The handler still resolves the confirmed range, verifies cold hash lookups, checks request limits and applies the original filters and markers.
+
+The offline replay uses ledger 107855813 from the test fixtures. The normal tests check the stores, pagination and errors. To measure handler time including serialization, run the following in a release build.
+
+```sh
+cargo test --locked --release -p ledger-engine --test rpc_history -- --ignored --nocapture --test-threads=1
+```
+
+Each line reports the case and API version, median and p95 in nanoseconds, response length in bytes and SHA-256 of the JSON. The replay warms each case before timing it. Cold history here means an archived ledger with a warm block cache. The measurements exclude network transport.
+
+## State reads
+
+`ledger_data` and `account_objects` check field names before filtering and serialize only matching rows. Account roots and MPT issuances keep their derived fields. For trust lines, the handlers read the binary balance, limits, flags and quality settings. The account determines which side supplies the limits and the sign of the balance.
+
+The names and IDs used by `feature`, `account_info` and order books come from a shared protocol table. The set of enabled amendments is read from the requested ledger each time.
 
 ## Local and forwarded methods
 

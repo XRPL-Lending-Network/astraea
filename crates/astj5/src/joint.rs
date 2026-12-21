@@ -1,5 +1,6 @@
 //! JC04: joint scalar selection and separated instruction/argument streams.
 use super::*;
+use std::borrow::Borrow;
 
 pub(crate) enum Scalar<'a> {
     Literal(&'a [u8]),
@@ -13,60 +14,79 @@ fn zig(d: i64) -> u64 {
 fn unzig(z: u64) -> i64 {
     ((z >> 1) as i64) ^ -((z & 1) as i64)
 }
-fn var(n: u64) -> Vec<u8> {
-    let mut v = vec![];
-    put(&mut v, n);
-    v
+/// The last sixteen distinct dictionary IDs, in most recent order.
+#[derive(Default)]
+struct Recent {
+    ids: [usize; 16],
+    len: usize,
 }
-fn touch(recent: &mut Vec<usize>, id: usize) {
-    if let Some(p) = recent.iter().position(|&x| x == id) {
-        recent.remove(p);
+impl Recent {
+    fn touch(&mut self, id: usize) -> Option<usize> {
+        let pos = self.ids[..self.len].iter().position(|&v| v == id);
+        let at = pos.unwrap_or_else(|| self.len.min(self.ids.len() - 1));
+        self.ids.copy_within(..at, 1);
+        self.ids[0] = id;
+        if pos.is_none() && self.len < self.ids.len() {
+            self.len += 1;
+        }
+        pos
     }
-    recent.insert(0, id);
-    recent.truncate(16);
+    fn reuse(&mut self, pos: usize) -> Res<usize> {
+        if pos >= self.len {
+            return Err("joint recent index".into());
+        }
+        self.ids[..=pos].rotate_right(1);
+        Ok(self.ids[0])
+    }
 }
-pub(crate) fn encode(
-    values: &[Option<Vec<u8>>],
-    deltas: &[Option<(u8, u64)>],
-    ids: &HashMap<Vec<u8>, usize>,
+
+pub(crate) fn encode<T: Borrow<[u8]> + Eq + std::hash::Hash>(
+    values: &[Option<T>],
+    deltas: &[Delta],
+    ids: &HashMap<T, usize>,
     compact_signatures: bool,
 ) -> Res<Vec<u8>> {
     encode_recent(values, deltas, ids, compact_signatures, false)
 }
-pub(crate) fn encode_recent(
-    values: &[Option<Vec<u8>>],
-    deltas: &[Option<(u8, u64)>],
-    ids: &HashMap<Vec<u8>, usize>,
+pub(crate) fn encode_recent<T: Borrow<[u8]> + Eq + std::hash::Hash>(
+    values: &[Option<T>],
+    deltas: &[Delta],
+    ids: &HashMap<T, usize>,
     compact_signatures: bool,
     mtf: bool,
 ) -> Res<Vec<u8>> {
-    if values.len() != deltas.len() {
+    if values.len() < deltas.len() {
         return Err("joint delta count".into());
     }
-    let (mut tags, mut args) = (vec![], vec![]);
+    let (mut tags, mut args) = (
+        Vec::with_capacity(values.len()),
+        Vec::with_capacity(values.len()),
+    );
     let (mut last_id, mut previous) = (0u64, [0u64; 2]);
-    let mut recent = vec![];
-    for (value, delta) in values.iter().zip(deltas) {
+    let mut recent = Recent::default();
+    for (position, value) in values.iter().enumerate() {
         let Some(v) = value else {
             tags.push(1);
             continue;
         };
+        let v: &[u8] = v.borrow();
         if [4, 8].contains(&v.len()) {
             let width = v.len();
             let slot = usize::from(width == 8);
             let mut bytes = [0u8; 8];
             bytes[8 - width..].copy_from_slice(v);
             let n = u64::from_be_bytes(bytes);
-            let global = var(zig(n.wrapping_sub(previous[slot]) as i64));
-            let context = delta
-                .filter(|(w, _)| *w as usize == width)
-                .map(|(_, z)| var(z));
-            if let Some(d) = context.filter(|d| d.len() <= global.len() && d.len() < width) {
+            let global = zig(n.wrapping_sub(previous[slot]) as i64);
+            let len = var_len(global);
+            if let Some(z) = context_value(deltas, position).filter(|z| {
+                let size = var_len(*z);
+                size <= len && size < width
+            }) {
                 tags.push(if width == 4 { 2 } else { 3 });
-                args.extend(d);
-            } else if global.len() < width {
+                put(&mut args, z);
+            } else if len < width {
                 tags.push(if width == 4 { 5 } else { 6 });
-                args.extend(global);
+                put(&mut args, global);
                 previous[slot] = n;
             } else {
                 tags.push(if width == 4 { 7 } else { 8 });
@@ -74,7 +94,8 @@ pub(crate) fn encode_recent(
                 previous[slot] = n;
             }
         } else if let Some(&id) = ids.get(v) {
-            if let Some(pos) = recent.iter().position(|&x| x == id).filter(|_| mtf) {
+            let found = if mtf { recent.touch(id) } else { None };
+            if let Some(pos) = found {
                 tags.push(9);
                 args.push(pos as u8);
             } else {
@@ -82,7 +103,6 @@ pub(crate) fn encode_recent(
                 put(&mut args, zig((id as u64).wrapping_sub(last_id) as i64));
             }
             last_id = id as u64;
-            touch(&mut recent, id);
         } else {
             tags.push(0);
             value_put(&mut args, v, compact_signatures);
@@ -118,6 +138,18 @@ pub(crate) fn decode_into(
     data: &[u8],
     count: usize,
     dictionary_len: usize,
+    emit: impl FnMut(Scalar<'_>) -> Res<()>,
+) -> Res<()> {
+    decode_first(data, count, count, dictionary_len, emit)
+}
+
+/// Read only the selected prefix of a previously verified column.
+/// The full decoder consumes every tag and rejects trailing arguments.
+pub(crate) fn decode_first(
+    data: &[u8],
+    count: usize,
+    first: usize,
+    dictionary_len: usize,
     mut emit: impl FnMut(Scalar<'_>) -> Res<()>,
 ) -> Res<()> {
     let mut r = Read::new(data);
@@ -128,7 +160,10 @@ pub(crate) fn decode_into(
         return Err("joint tag count".into());
     }
     let (mut last_id, mut previous) = (0u64, [0u64; 2]);
-    let mut recent = vec![];
+    let mut recent = Recent::default();
+    // Only streams containing a recent-reference tag need a move-to-front list.
+    let tags = tags.get(..first).ok_or("joint tag count")?;
+    let remembers = tags.contains(&9);
     let mut der = [0; DER_MAX];
     for &tag in tags {
         let number;
@@ -142,14 +177,13 @@ pub(crate) fn decode_into(
                 if id >= dictionary_len {
                     return Err("joint dictionary id".into());
                 }
-                touch(&mut recent, id);
+                if remembers {
+                    recent.touch(id);
+                }
                 Scalar::Dictionary(id)
             }
             9 => {
-                let id = *recent
-                    .get(args.byte()? as usize)
-                    .ok_or("joint recent index")?;
-                touch(&mut recent, id);
+                let id = recent.reuse(args.byte()? as usize)?;
                 last_id = id as u64;
                 Scalar::Dictionary(id)
             }
@@ -172,7 +206,9 @@ pub(crate) fn decode_into(
             _ => return Err("joint tag".into()),
         })?;
     }
-    args.end()?;
+    if first == count {
+        args.end()?;
+    }
     Ok(())
 }
 
@@ -208,13 +244,33 @@ mod tests {
         }
     }
     #[test]
+    fn delta_storage_starts_late_and_omits_empty_suffixes() {
+        let mut column = ColumnValues::default();
+        for _ in 0..512 {
+            column.push(Some(&[0; 8]), None);
+        }
+        assert_eq!(column.deltas.capacity(), 0);
+        column.push(Some(&[1; 8]), std::num::NonZeroU64::new(u64::MAX));
+        column.push(None, None);
+        assert_eq!(column.deltas.len(), 513);
+        assert_eq!(context_value(&column.deltas, 511), None);
+        assert_eq!(context_value(&column.deltas, 512), Some(u64::MAX));
+        assert_eq!(context_value(&column.deltas, 513), None);
+    }
+    #[test]
     fn context_delta_does_not_change_column_predictor() {
         let values = vec![
             Some(100u64.to_be_bytes().to_vec()),
             Some(9000u64.to_be_bytes().to_vec()),
             Some(101u64.to_be_bytes().to_vec()),
         ];
-        let bytes = encode(&values, &[None, Some((8, 2)), None], &HashMap::new(), true).unwrap();
+        let bytes = encode(
+            &values,
+            &[None, std::num::NonZeroU64::new(2)],
+            &HashMap::new(),
+            true,
+        )
+        .unwrap();
         let out = decode(&bytes, 3, 0).unwrap();
         assert!(matches!(out[1], Owned::ContextDelta(8, 2)));
         assert!(matches!(&out[2],Owned::Literal(v) if v==&101u64.to_be_bytes()));
