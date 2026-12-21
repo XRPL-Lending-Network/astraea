@@ -696,7 +696,11 @@ impl Metrics {
             "When the publisher's latest UNL list expires, Unix time.",
             lists(|l| l.expiration.to_string()),
         );
-        self.coverage.render(&mut out);
+        // Until the history range is known (just after a start, or when
+        // reading it failed), a 0 would read as lost history to an alert.
+        if self.coverage.last_ledger > 0 {
+            self.coverage.render(&mut out);
+        }
         self.api.render(&mut out);
         process(&mut out);
         out
@@ -766,6 +770,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn no_coverage_before_the_range_is_known() {
+        let mut m = Metrics::default();
+        assert!(!m.render().contains("astraea_history_first_ledger"));
+        m.coverage.first_ledger = 32_571;
+        m.coverage.last_ledger = 109_000_000;
+        assert!(
+            m.render()
+                .contains("\nastraea_history_first_ledger 32571\n")
+        );
+    }
+
+    #[test]
     fn render_is_valid_exposition() {
         let m = Metrics {
             last_ledger: 107_875_645,
@@ -830,6 +846,7 @@ mod tests {
             ..Metrics::default()
         };
         m.coverage.first_ledger = 86_339_141;
+        m.coverage.last_ledger = 109_000_000;
         m.coverage.bytes.insert("cold", 466_000_000_000);
         m.api
             .proofs
