@@ -1,8 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.7.5
 
 - Web pages can call the public listeners straight from a browser: every answer there, refusals included, carries `Access-Control-Allow-Origin: *`, and `OPTIONS` gets a preflight answer that costs the client nothing. The listeners of `--api-addr` don't send these headers.
+- `--public-old-state`: public listeners can answer state queries for ledgers before the snapshot from the version index (`--old-state`). It needs `--max-requests` and `--work-ms`, so that a client pays for the cold blocks its request decompresses. Off by default. On mainnet, over 500 requests at random ledgers since 2013, `account_info` took 8 to 10 ms at the median and 60 ms at p95, `account_lines` and `account_objects` with a limit of 200 about 30 and 145 ms, and the first 400 trust lines of the largest accounts up to 0.4 s. The 360 of those answers compared with Clio were all the same.
+- Evidence packages name the cryptographic algorithms they rest on (`algorithms`). `witness-verify` refuses a package that names one it does not know, and its report lists the algorithms it checked. Earlier verifiers read the new packages as before.
+- [docs/cryptography.md](docs/cryptography.md) and a CycloneDX bill of materials (`docs/cbom.json`) list every algorithm in use and what a quantum computer would change.
+- Packaging: releases carry Linux binaries with checksums and a container image; `contrib/systemd` has example units.
+- `scripts/astraea-history-bench.py` times history reads the way the 0.7.2 numbers were taken, and [docs/proof.md](docs/proof.md) shows how to check a proof from the public endpoint yourself.
 
 ## 0.7.2
 

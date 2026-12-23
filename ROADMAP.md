@@ -64,10 +64,10 @@ Released.
 
 - A version index over the cold history answers state methods at any ledger back to 32571, on your own listeners. On mainnet it covers ledgers 32571 to 107874182 and takes 106 GB; it was built in 14 hours with 16 GB of memory.
 - A public endpoint behind a tunnel that terminates TLS, with the full history.
+- Since 0.7.5: old state on public listeners as an option, public listeners that browsers can call, evidence packages that name their algorithms, release binaries with checksums, a container image and example systemd units.
 
 ## Next
 
-- Old state on public listeners, once reading it costs little enough to offer anonymous clients.
-- Reading deep pages of old history at least as fast as Clio.
+- Reading deep pages of old history at least as fast as Clio, measured on one host.
 - Public benchmarks against Clio and the XRPLA archive: disk, memory, latency.
-- Packaging: container images, a systemd example, and a release pipeline with reproducible binaries.
+- 1.0: a promise that the API, the storage formats and the evidence format stay compatible within a major version.

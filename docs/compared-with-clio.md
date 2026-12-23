@@ -39,7 +39,7 @@ Speed depends on what is being read. These runs are from version 0.2, on one mac
 | `account_tx`, p99, pages of 200 from cold history | 106 ms | 128 ms |
 | Requests per second, 16 clients, same pages | 453 | 433 |
 
-Deep pages of old history are slower on Astraea: it has to decode blocks to read them, which is the cost of the smaller disk. Clio also has years of production behind it and scales out with its database.
+In those runs deep pages of old history were slower on Astraea: it has to decode blocks to read them, which is the cost of the smaller disk. Version 0.7.2 cut the p99 of such pages from 133 to 47 ms on its own mix of requests; the test on one machine has not been repeated since. Clio also has years of production behind it and scales out with its database.
 
 ## What 0.4 removed
 

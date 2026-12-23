@@ -25,7 +25,7 @@ curl -s https://astraea.xrpl-lending.network/ \
   -d '{"method":"server_info","params":[{}]}'
 ```
 
-It is free and needs no key. Requests to submit or sign transactions are not accepted. State queries for ledgers before the state snapshot answer `lgrNotFound` here: reading them decompresses cold blocks, which is too heavy to offer anonymous clients for now. Run a server of your own for those.
+It is free and needs no key. Requests to submit or sign transactions are not accepted. State queries (`account_info`, `account_lines`, `account_objects`, `ledger_entry` and others, see [docs/api.md](docs/api.md)) can name any ledger since the start of history. Web pages can call the endpoint straight from a browser.
 
 ### Limits
 
@@ -82,7 +82,7 @@ Both feed the API. More detail in [docs/architecture.md](docs/architecture.md).
 
 ## How it differs from Clio
 
-Clio keeps history in a database server. Astraea keeps it in files, in a codec built for XRPL's binary objects, read by the server itself. On the same ledgers on one host, history takes about a third of the disk Clio needs, and no database runs next to it. Clio is still slightly faster on deep pages of old history, because Astraea has to decode blocks to read them. The method, the numbers and the cases where Clio is ahead are in [docs/compared-with-clio.md](docs/compared-with-clio.md).
+Clio keeps history in a database server. Astraea keeps it in files, in a codec built for XRPL's binary objects, read by the server itself. On the same ledgers on one host, history takes about a third of the disk Clio needs, and no database runs next to it. When both last ran on one host, with version 0.2, Clio was slightly faster on deep pages of old history; 0.7.2 has since cut the p99 of such pages to about a third. The method, the numbers and the cases where Clio is ahead are in [docs/compared-with-clio.md](docs/compared-with-clio.md).
 
 ## What you can ask it
 
