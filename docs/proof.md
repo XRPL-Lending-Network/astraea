@@ -22,4 +22,20 @@ Confirming ledger `N` confirms every loaded ledger before it, because the loader
 
 A cold hash lookup checks the candidate transaction ID and preserves its original storage position. `proof_tx` reads the whole ledger to compute all leaves and build the path, even when a regular `tx` request would need only one row.
 
+## Check one yourself
+
+This takes a transaction from the public endpoint and checks its proof on your own machine. You need `witness-verify` (from a release, or `cargo build --release -p witness-verify`), `curl` and `jq`.
+
+```bash
+curl -s https://astraea.xrpl-lending.network/ \
+  -d '{"method":"proof_tx","params":[{"transaction":"<hash>"}]}' \
+  | jq .result.proof > package.json
+```
+
+```bash
+witness-verify evidence package.json
+```
+
+The second command makes no network requests: disconnect first if you like. It prints a report and exits with 0 only if everything in the package checks out. In the report, `confirmed_hash` is the ledger that reached quorum, `signers` and `quorum` say by how much, and each entry of `transactions` has `included` and `in_confirmed_ledger`. Compare `tx_hash` there with the hash you asked for. To see it fail, change one character in `package.json` and run it again.
+
 `witness-verify evidence` checks a package with no network access and no trust in Astraea. The format is specified in [evidence-format.md](evidence-format.md).
