@@ -42,6 +42,7 @@ PAGES = [
     ("docs/api.md", "api.html"),
     ("docs/lending.md", "lending.html"),
     ("docs/evidence-format.md", "evidence-format.html"),
+    ("docs/cryptography.md", "cryptography.html"),
     ("docs/running.md", "running.html"),
     ("docs/metrics.md", "metrics.html"),
     ("docs/compared-with-clio.md", "compared-with-clio.html"),

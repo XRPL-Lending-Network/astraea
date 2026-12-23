@@ -28,7 +28,7 @@ use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::keys::node_public;
+use crate::keys::{KeyType, key_type, node_public};
 use crate::manifest::Manifest;
 use crate::negative_unl::NegativeUnl;
 use crate::quorum::{
@@ -49,9 +49,38 @@ pub const FORMAT_V3: &str = "xrpl-witness/evidence/3";
 /// Bundle that reaches older ledgers through skip lists (`skips`).
 pub const FORMAT_V4: &str = "xrpl-witness/evidence/4";
 
+/// The hash that ledgers, transactions and state objects are linked by.
+pub const HASH_SHA512_HALF: &str = "sha512-half";
+
+/// Cryptographic algorithms a bundle rests on. A verifier older than a new
+/// algorithm can then say so, instead of reporting a quorum it can't count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Algorithms {
+    pub hash: String,
+    /// Names as in `KeyType::name`, sorted.
+    pub signatures: Vec<String>,
+}
+
+impl Algorithms {
+    /// What this verifier can't check. The claim is the builder's word, so it
+    /// can only make the check stricter.
+    fn unknown(&self) -> Vec<&str> {
+        let known = [KeyType::Secp256k1.name(), KeyType::Ed25519.name()];
+        let signatures = self.signatures.iter().map(String::as_str);
+        (self.hash != HASH_SHA512_HALF)
+            .then_some(self.hash.as_str())
+            .into_iter()
+            .chain(signatures.filter(|s| !known.contains(s)))
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Bundle {
     pub format: String,
+    /// Absent in bundles built before 0.7.5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algorithms: Option<Algorithms>,
     pub ledger_index: u32,
     /// The hash that, according to whoever built the bundle, reached quorum.
     pub ledger_hash: String,
@@ -372,6 +401,8 @@ pub fn signing_to_master(manifests: &[Manifest]) -> (HashMap<Key, Key>, usize) {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Report {
     pub ledger_index: u32,
+    /// Algorithms this check relied on, found from the keys, not taken from the bundle.
+    pub algorithms: Algorithms,
     /// The hash that reached quorum under the verifier's policy.
     pub confirmed_hash: Option<String>,
     /// Whether it matches the one claimed in the bundle.
@@ -463,6 +494,13 @@ pub fn verify(bundle: &Bundle, trust: &Trust) -> Report {
             "format {}, expected {FORMAT}, {FORMAT_V2}, {FORMAT_V3} or {FORMAT_V4}",
             bundle.format
         ));
+    }
+    if let Some(a) = &bundle.algorithms {
+        for name in a.unknown() {
+            problems.push(format!(
+                "algorithm {name} is not known to this verifier: a newer one is needed"
+            ));
+        }
     }
     let hex_set =
         |v: &[String]| -> BTreeSet<Key> { v.iter().filter_map(|h| hex::decode(h).ok()).collect() };
@@ -569,6 +607,24 @@ pub fn verify(bundle: &Bundle, trust: &Trust) -> Report {
             signing_time: val.signing_time,
         });
     }
+
+    // Algorithms of the keys whose signatures were checked: the validators',
+    // their master keys and the publishers'.
+    let publisher_keys = publisher_manifests
+        .iter()
+        .filter(|m| m.verify().is_ok())
+        .flat_map(|m| std::iter::once(&m.master_key).chain(&m.signing_key));
+    let signatures: BTreeSet<&str> = observed
+        .iter()
+        .flat_map(|o| std::iter::once(&o.signing_key).chain(&o.master_key))
+        .chain(publisher_keys)
+        .filter_map(|k| key_type(k))
+        .map(KeyType::name)
+        .collect();
+    let algorithms = Algorithms {
+        hash: HASH_SHA512_HALF.into(),
+        signatures: signatures.into_iter().map(str::to_owned).collect(),
+    };
 
     // A decision for each hash with full votes, using the same rule as
     // confirmation at load time (`quorum::decide`): the time is the window of
@@ -744,6 +800,7 @@ pub fn verify(bundle: &Bundle, trust: &Trust) -> Report {
         .collect();
     Report {
         ledger_index: bundle.ledger_index,
+        algorithms,
         matches_claim: confirmed_hash
             .as_deref()
             .is_some_and(|h| h.eq_ignore_ascii_case(&bundle.ledger_hash)),
@@ -935,6 +992,7 @@ mod chain_tests {
     fn bundle(anchor: u32, chain: Vec<String>) -> Bundle {
         Bundle {
             format: FORMAT_V3.into(),
+            algorithms: None,
             ledger_index: anchor,
             ledger_hash: String::new(),
             policy: PolicySpec {

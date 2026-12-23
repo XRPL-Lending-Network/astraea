@@ -334,6 +334,7 @@ pub fn export(args: &ExportArgs) -> Res<bool> {
         (None, false) => return Err("--tx requires --rpc".into()),
     };
     let mut bundle = Bundle {
+        algorithms: None,
         format: if transactions.is_empty() {
             FORMAT
         } else {
@@ -382,6 +383,7 @@ pub fn export(args: &ExportArgs) -> Res<bool> {
         .into());
     }
     bundle.ledger_hash = hash;
+    bundle.algorithms = Some(report.algorithms);
     println!("{}", serde_json::to_string_pretty(&bundle)?);
     Ok(true)
 }

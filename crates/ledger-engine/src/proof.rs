@@ -230,7 +230,8 @@ impl Engine {
                 first_seen_ms: (seen != u64::MAX).then_some(seen),
             })
             .collect();
-        let bundle = Bundle {
+        let mut bundle = Bundle {
+            algorithms: None,
             format: if skips.is_empty() {
                 FORMAT_V3
             } else {
@@ -284,6 +285,7 @@ impl Engine {
                 ),
             ));
         }
+        bundle.algorithms = Some(r.algorithms);
         Ok((bundle, a.sequence))
     }
 

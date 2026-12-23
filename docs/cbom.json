@@ -1,0 +1,172 @@
+{
+  "bomFormat": "CycloneDX",
+  "specVersion": "1.6",
+  "version": 1,
+  "metadata": {
+    "component": {
+      "type": "application",
+      "name": "astraea"
+    }
+  },
+  "components": [
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "sha-512-half",
+      "name": "SHA-512Half",
+      "description": "First 256 bits of SHA-512. Ledger, transaction and state tree hashes, proof paths, archive seals.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "hash",
+          "parameterSetIdentifier": "256",
+          "classicalSecurityLevel": 128,
+          "cryptoFunctions": [
+            "digest"
+          ]
+        }
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "sha-256",
+      "name": "SHA-256",
+      "description": "Integrity of cold segments, indexes and downloads; Base58Check checksums.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "hash",
+          "parameterSetIdentifier": "256",
+          "classicalSecurityLevel": 128,
+          "cryptoFunctions": [
+            "digest"
+          ]
+        }
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "ed25519",
+      "name": "Ed25519",
+      "description": "Validator, manifest and UNL publisher signatures. Verification only.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "curve": "edwards25519",
+          "classicalSecurityLevel": 128,
+          "nistQuantumSecurityLevel": 0,
+          "cryptoFunctions": [
+            "verify"
+          ]
+        }
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "ecdsa-secp256k1",
+      "name": "ECDSA-secp256k1",
+      "description": "Validator, manifest and UNL publisher signatures over SHA-512Half. Verification only.",
+      "cryptoProperties": {
+        "assetType": "algorithm",
+        "algorithmProperties": {
+          "primitive": "signature",
+          "curve": "secp256k1",
+          "classicalSecurityLevel": 128,
+          "nistQuantumSecurityLevel": 0,
+          "cryptoFunctions": [
+            "verify"
+          ]
+        }
+      }
+    },
+    {
+      "type": "cryptographic-asset",
+      "bom-ref": "tls",
+      "name": "TLS",
+      "description": "Outgoing HTTPS, by rustls with ring.",
+      "cryptoProperties": {
+        "assetType": "protocol",
+        "protocolProperties": {
+          "type": "tls",
+          "version": "1.2, 1.3"
+        }
+      }
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/ed25519-dalek@3.0.0",
+      "name": "ed25519-dalek",
+      "version": "3.0.0",
+      "purl": "pkg:cargo/ed25519-dalek@3.0.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/k256@0.14.0",
+      "name": "k256",
+      "version": "0.14.0",
+      "purl": "pkg:cargo/k256@0.14.0"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/sha2@0.10.9",
+      "name": "sha2",
+      "version": "0.10.9",
+      "purl": "pkg:cargo/sha2@0.10.9"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/sha2@0.11.3",
+      "name": "sha2",
+      "version": "0.11.3",
+      "purl": "pkg:cargo/sha2@0.11.3"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/rustls@0.23.48",
+      "name": "rustls",
+      "version": "0.23.48",
+      "purl": "pkg:cargo/rustls@0.23.48"
+    },
+    {
+      "type": "library",
+      "bom-ref": "pkg:cargo/ring@0.17.14",
+      "name": "ring",
+      "version": "0.17.14",
+      "purl": "pkg:cargo/ring@0.17.14"
+    }
+  ],
+  "dependencies": [
+    {
+      "ref": "pkg:cargo/ed25519-dalek@3.0.0",
+      "provides": [
+        "ed25519"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/k256@0.14.0",
+      "provides": [
+        "ecdsa-secp256k1"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/sha2@0.10.9",
+      "provides": [
+        "sha-512-half",
+        "sha-256"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/sha2@0.11.3",
+      "provides": [
+        "sha-512-half",
+        "sha-256"
+      ]
+    },
+    {
+      "ref": "pkg:cargo/rustls@0.23.48",
+      "provides": [
+        "tls"
+      ]
+    }
+  ]
+}

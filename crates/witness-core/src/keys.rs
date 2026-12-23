@@ -25,6 +25,16 @@ pub enum KeyType {
     Ed25519,
 }
 
+impl KeyType {
+    /// The name evidence bundles use for the algorithm.
+    pub fn name(self) -> &'static str {
+        match self {
+            KeyType::Secp256k1 => "secp256k1",
+            KeyType::Ed25519 => "ed25519",
+        }
+    }
+}
+
 pub fn key_type(pk: &[u8]) -> Option<KeyType> {
     match (pk.len(), pk.first()) {
         (33, Some(0xED)) => Some(KeyType::Ed25519),

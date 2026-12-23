@@ -24,6 +24,17 @@ verifier does not take those notes on faith.
 | `provenance` | `source`: the collector; `exported_ms`; `seals`: seals of the archive segments holding these validations | the archive's seal chain |
 | `transactions[]` (version 2) | inclusion proofs: `ledger_header` (118 bytes), `tx`, `meta`, `path` (inner nodes of the transaction tree from the root, 16 hashes each) | the header hash is the ledger hash signed by validators |
 
+Packages of every version may also carry `algorithms`: `hash`, the hash that
+links ledgers, transactions and objects (`sha512-half`), and `signatures`,
+the names of the signature algorithms the package rests on (`ed25519`,
+`secp256k1`). Astraea and `witness-verify export` write it since 0.7.5. It is
+the assembler's word, so it can only make the check stricter: a verifier that
+meets a name it does not know reports a problem and the check fails, which
+tells "this package needs a newer verifier" from "the quorum was not
+reached". The verifier's report has its own `algorithms`, taken from the keys
+whose signatures it checked. Earlier verifiers ignore the field and read the
+package as before.
+
 ## Version 3
 
 `xrpl-witness/evidence/3` adds two fields. Fields from versions 1 and 2 are

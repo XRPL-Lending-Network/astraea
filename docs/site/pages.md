@@ -19,6 +19,7 @@
 | [API](api.md) | Methods, parameters, differences from Clio, error behaviour |
 | [Vaults and lending](lending.md) | Vaults, loan brokers, loans and their shares: what to ask, listing every object, proofs |
 | [Evidence format](evidence-format.md) | The evidence package, field by field |
+| [Cryptography](cryptography.md) | Every algorithm in use, and what a quantum computer would change |
 | [Running](running.md) | Building, flags, operating a server |
 | [Metrics](metrics.md) | Prometheus metrics |
 | [Compared with Clio](compared-with-clio.md) | Design differences and measurements |

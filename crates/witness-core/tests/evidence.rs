@@ -173,6 +173,27 @@ fn bundle_v2() -> Bundle {
 }
 
 #[test]
+fn algorithms_come_from_the_keys_and_an_unknown_one_is_refused() {
+    let mut b = bundle();
+    // Bundles built before the field are read as before.
+    assert!(b.algorithms.is_none());
+    assert!(!serde_json::to_string(&b).unwrap().contains("algorithms"));
+    let r = verify(&b, &trust(&[RIPPLE, XRPLF]));
+    assert_eq!(r.algorithms.hash, "sha512-half");
+    assert_eq!(r.algorithms.signatures, ["ed25519", "secp256k1"]);
+
+    b.algorithms = Some(r.algorithms);
+    let r = verify(&b, &trust(&[RIPPLE, XRPLF]));
+    assert!(r.problems.is_empty(), "{:?}", r.problems);
+
+    let claimed = b.algorithms.as_mut().unwrap();
+    claimed.signatures.push("ml-dsa-65".into());
+    let r = verify(&b, &trust(&[RIPPLE, XRPLF]));
+    assert_eq!(r.problems.len(), 1);
+    assert!(r.problems[0].contains("ml-dsa-65"), "{:?}", r.problems);
+}
+
+#[test]
 fn v2_bundle_proves_transactions_in_the_confirmed_ledger() {
     let b = bundle_v2();
     let json = serde_json::to_string(&b).unwrap();
