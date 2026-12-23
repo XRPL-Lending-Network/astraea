@@ -168,9 +168,13 @@ struct Args {
     /// Version index over cold history (`astraea-state history-state-index`).
     /// With it, account_info, ledger_entry, account_lines, account_objects and
     /// vault_info answer for ledgers before the snapshot, within the index's
-    /// range, on --api-addr only: the public API keeps refusing them.
+    /// range, on --api-addr; on the public API only with --public-old-state.
     #[arg(long)]
     old_state: Option<PathBuf>,
+    /// Answer for ledgers before the snapshot on the public API too. Such a read
+    /// decompresses cold blocks, so --work-ms has to charge clients for it.
+    #[arg(long, requires_all = ["old_state", "public_api_addr", "max_requests", "work_ms"])]
+    public_old_state: bool,
 }
 
 /// Writes a ledger and records it in the metrics.
@@ -797,6 +801,9 @@ async fn run(args: Args) -> Result<(), String> {
             whitelist: args.limit_whitelist.clone(),
             trusted_proxies: args.trusted_proxies.clone(),
         };
+        if args.public_old_state && guard.work_ms.is_none() {
+            return Err("--public-old-state needs --work-ms above 0".into());
+        }
         if !args.public_api_addr.is_empty() && !guard.enabled() {
             return Err("--public-api-addr needs limits: set --max-requests, \
                         --max-response-bytes or --max-connections"
@@ -824,6 +831,7 @@ async fn run(args: Args) -> Result<(), String> {
                 max_forwards: args.public_max_forwards.max(1),
                 max_sessions: args.public_max_sessions.max(1),
                 max_accounts: args.public_max_accounts,
+                old_state: args.public_old_state,
             };
             (Default::default(), Some(public))
         };

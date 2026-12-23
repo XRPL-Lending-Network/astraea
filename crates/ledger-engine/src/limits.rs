@@ -64,12 +64,12 @@ pub fn start(limit: Duration) -> Deadline {
     Deadline(())
 }
 
-/// `start` for a request from a public listener. Such a request also does not
-/// read state before the snapshot: a read there decompresses cold blocks, and
-/// the public budgets don't count that work yet.
-pub fn start_public(limit: Duration) -> Deadline {
+/// `start` for a request from a public listener. Unless `old_state` is set
+/// (`--public-old-state`), such a request does not read state before the
+/// snapshot: a read there decompresses cold blocks.
+pub fn start_public(limit: Duration, old_state: bool) -> Deadline {
     let d = start(limit);
-    NO_OLD_STATE.with(|o| o.set(true));
+    NO_OLD_STATE.with(|o| o.set(!old_state));
     d
 }
 

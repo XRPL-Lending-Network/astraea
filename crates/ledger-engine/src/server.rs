@@ -175,6 +175,8 @@ pub struct PublicConfig {
     pub max_forwards: usize,
     pub max_sessions: usize,
     pub max_accounts: usize,
+    /// Whether public requests may read state before the snapshot.
+    pub old_state: bool,
 }
 
 /// What differs between `--api-addr` and a public listener.
@@ -184,6 +186,7 @@ struct Public {
     own_inflight: Arc<Semaphore>,
     sessions: Arc<Semaphore>,
     max_accounts: usize,
+    old_state: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -557,11 +560,11 @@ async fn call_own(
     }
     let engine = s.engine.clone();
     let name = is_proof.then(|| method.clone());
-    let public = s.public.is_some();
+    let public = s.public.as_ref().map(|p| p.old_state);
     let guard = s.guard.clone();
     let task = move || {
-        let _limit = if public {
-            crate::limits::start_public(PUBLIC_REQUEST_LIMIT)
+        let _limit = if let Some(old_state) = public {
+            crate::limits::start_public(PUBLIC_REQUEST_LIMIT, old_state)
         } else {
             crate::limits::start(REQUEST_LIMIT)
         };
@@ -1094,6 +1097,7 @@ fn apps(
                 own_inflight: shared.inflight.clone(),
                 sessions: Arc::new(Semaphore::new(p.max_sessions)),
                 max_accounts: p.max_accounts,
+                old_state: p.old_state,
             }),
             ..shared.clone()
         };
@@ -1234,6 +1238,7 @@ mod tests {
             max_forwards: 1,
             max_sessions: 1,
             max_accounts: 1,
+            old_state: false,
         }
     }
 
@@ -1275,6 +1280,7 @@ mod tests {
                 own_inflight: shared.inflight.clone(),
                 sessions: Arc::new(Semaphore::new(1)),
                 max_accounts: 1,
+                old_state: false,
             }),
             ..shared.clone()
         };

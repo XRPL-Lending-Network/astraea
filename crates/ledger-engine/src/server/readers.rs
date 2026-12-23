@@ -149,7 +149,7 @@ mod tests {
                 assert!(crate::limits::old_state_allowed());
                 assert!(crate::limits::current().is_none());
                 assert!(!crate::rawjson::enabled());
-                let _deadline = crate::limits::start_public(Duration::ZERO);
+                let _deadline = crate::limits::start_public(Duration::ZERO, false);
                 assert!(!crate::limits::old_state_allowed());
                 crate::rawjson::with(|| assert!(crate::rawjson::enabled()));
                 Ok(Map::new())
