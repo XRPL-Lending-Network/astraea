@@ -1,0 +1,27 @@
+# Example unit for witness-unl. Start it first and leave it running: publishers
+# serve only their current list, so a list that was missed is gone.
+[Unit]
+Description=Astraea: archive of signed UNL lists
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=astraea
+Group=astraea
+ExecStart=/usr/local/bin/witness-unl --data-dir /var/lib/astraea/unl
+Restart=always
+RestartSec=30s
+
+StateDirectory=astraea
+StateDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

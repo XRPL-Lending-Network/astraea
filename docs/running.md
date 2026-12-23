@@ -26,6 +26,29 @@ RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
 
 On a mix of history and state requests (expanded ledgers across the whole range, transactions by hash, `account_tx` pages, account state, `book_changes`) this cut p99 latency by 14% and CPU per request by 5%. We also measured mimalloc in place of the system allocator: peak memory fell from 8.3 to 4.8 GB, but 16 parallel clients got 19% fewer requests per second, so the system allocator stays.
 
+## Prebuilt binaries, systemd and containers
+
+Releases from 0.7.5 on carry two archives for Linux: `x86-64` runs on any 64-bit Intel or AMD processor, `x86-64-v3` needs AVX2 and is faster. Check the download first:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS
+```
+
+The archives are built by `.github/workflows/release.yml` from the tagged commit with the pinned toolchain and `Cargo.lock`, with no build paths or times in the files, so building the same commit in the same runner image should give the same checksums.
+
+`contrib/systemd/` has example units for `astraea-ingest` and `witness-unl` with a sandbox that leaves them only `/var/lib/astraea`. Put in your node's address and review the flags before starting them.
+
+The `Dockerfile` builds an image with every binary; each release is also pushed as `ghcr.io/xrpl-lending-network/astraea:<version>`. Data lives in `/var/lib/astraea`, owned by user 10001, and `docker stop` needs up to 30 seconds:
+
+```bash
+docker run -d --name astraea --stop-timeout 30 --ulimit nofile=65536 \
+  -v /srv/astraea:/var/lib/astraea -p 127.0.0.1:51233:51233 \
+  ghcr.io/xrpl-lending-network/astraea:<version> \
+  astraea-ingest --grpc http://<node-host>:50051 --data-dir /var/lib/astraea/engine \
+  --validations-ws ws://<node-host>:6006 --unl-dir /var/lib/astraea/unl \
+  --api-addr 0.0.0.0:51233
+```
+
 ## UNL archive
 
 ```bash
@@ -146,7 +169,7 @@ Segments in the older `astraea-cold/1` format hold every state patch. `astraea-s
 
 Segments written before 0.3 also carry ASIX2 indexes (`cold-F.asix`) that nothing reads; `astraea-state history-cold-drop-index <dir>` removes them, the manifest first and then the file. Run it after the server has been upgraded to 0.3: earlier versions refuse a segment whose manifest lacks the file.
 
-`astraea-state history-state-replay` checks the state patches of the cold history: starting from a state snapshot, it applies each ledger's patches and compares the state root with the header. Use it before building a version index; it stops at the first ledger that differs. `astraea-state history-state-index` then builds the index for the checked range from the same snapshot (`--base`) and the cold directory, and checks every file it wrote. The index answers only for the range in its manifest. Start `astraea-ingest` with `--old-state <index dir>` to serve it: `account_info`, `ledger_entry`, `account_lines`, `account_objects` and `vault_info` then answer on those ledgers on `--api-addr`, and `server_info` reports the range as `astraea.old_state_ledgers`. Public listeners don't serve it yet. The server checks the index's manifest, block directories and base state when it starts and refuses to start if they don't match; each block is checked when it is read.
+`astraea-state history-state-replay` checks the state patches of the cold history: starting from a state snapshot, it applies each ledger's patches and compares the state root with the header. Use it before building a version index; it stops at the first ledger that differs. `astraea-state history-state-index` then builds the index for the checked range from the same snapshot (`--base`) and the cold directory, and checks every file it wrote. The index answers only for the range in its manifest. Start `astraea-ingest` with `--old-state <index dir>` to serve it: `account_info`, `ledger_entry`, `account_lines`, `account_objects` and `vault_info` then answer on those ledgers on `--api-addr`, and `server_info` reports the range as `astraea.old_state_ledgers`. Public listeners serve it only with `--public-old-state`, which also needs `--max-requests` and `--work-ms`, so that a client pays for the cold blocks its request decompresses. The server checks the index's manifest, block directories and base state when it starts and refuses to start if they don't match; each block is checked when it is read.
 
 Their settings come from environment variables; `ASTRAEA_HOME` defaults to `/var/lib/astraea`:
 
@@ -183,6 +206,7 @@ The older scripts in `scripts/` cover what the check does not:
 - `astraea-cold-compare.py` samples ledgers, transactions and account history across a range;
 - `astraea-forward-compare.py`, `astraea-subs-compare.py`, `astraea-ws-compare.py` cover forwarding, `server_info` and subscriptions;
 - `astraea-clio-bench.py` measures latency and throughput of both servers on the same requests;
+- `astraea-history-bench.py` times history reads (transactions by hash and CTID, expanded ledgers, `account_tx` pages) on requests the server has not seen, and compares the answers of two runs;
 - `astraea-client-latency.py` does the same on a client's real requests from the Clio log, in their real mix.
 
 What those comparisons found, and how the two servers differ, is in [compared-with-clio.md](compared-with-clio.md).

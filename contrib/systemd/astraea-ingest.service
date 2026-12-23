@@ -1,0 +1,49 @@
+# Example unit for astraea-ingest. Replace <node-host> and review every flag:
+# https://xrpl-lending-network.github.io/astraea/running.html
+[Unit]
+Description=Astraea: XRP Ledger history server
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+User=astraea
+Group=astraea
+ExecStart=/usr/local/bin/astraea-ingest \
+  --grpc http://<node-host>:50051 \
+  --data-dir /var/lib/astraea/engine \
+  --validations-ws ws://<node-host>:6006 \
+  --unl-dir /var/lib/astraea/unl \
+  --api-addr 127.0.0.1:51233 \
+  --forward-rpc http://<node-host>:51234
+# SIGINT stops between two ledgers.
+KillSignal=SIGINT
+TimeoutStopSec=30s
+Restart=always
+RestartSec=5s
+# Tables, cold segments and client sockets go past the default soft limit of 1024.
+LimitNOFILE=65536
+MemoryMax=16G
+
+StateDirectory=astraea
+StateDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

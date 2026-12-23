@@ -1,0 +1,84 @@
+name: Release
+
+# Builds the binaries of a published release and attaches them to it with
+# SHA256SUMS, and pushes the container image to ghcr.io. Started by hand, it
+# builds the same files and keeps them as artifacts of the run only.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BINS: astraea-ingest astraea-snapshot astraea-state astraea-xrpla witness-archiver witness-unl witness-verify
+
+jobs:
+  binaries:
+    # An older glibc than the newest runner's, so the files run on more systems.
+    runs-on: ubuntu-22.04
+    strategy:
+      matrix:
+        cpu: [x86-64, x86-64-v3]
+    steps:
+      - uses: actions/checkout@v4
+      # The toolchain comes from rust-toolchain.toml.
+      - run: rustup show active-toolchain
+      # No path of the build machine and no build time go into the files, so
+      # the same commit, toolchain and image give the same bytes.
+      - name: Build
+        run: |
+          export RUSTFLAGS="-C target-cpu=${{ matrix.cpu }} --remap-path-prefix=$PWD=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo"
+          cargo build --release --locked --workspace --bins
+      - name: Pack
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          name="astraea-$version-linux-${{ matrix.cpu }}"
+          mkdir -p "$name" dist
+          for b in $BINS; do cp "target/release/$b" "$name/"; done
+          cp -r LICENSE.md README.md CHANGELOG.md contrib "$name/"
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            --mtime="@$(git log -1 --format=%ct)" -cf - "$name" | gzip -n > "dist/$name.tar.gz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.cpu }}
+          path: dist
+
+  attach:
+    needs: binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && sha256sum *.tar.gz | tee SHA256SUMS
+      - if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY"
+
+  image:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: docker build -t astraea .
+      - name: Check
+        run: docker run --rm astraea astraea-ingest --version
+      - if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          image=ghcr.io/xrpl-lending-network/astraea
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag astraea "$image:${TAG#v}"
+          docker push "$image:${TAG#v}"
