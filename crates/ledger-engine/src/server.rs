@@ -47,7 +47,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, options};
 use futures_util::SinkExt;
 use serde_json::{Map, Value, json};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -1020,6 +1020,41 @@ fn routes(shared: Shared) -> Router {
         .with_state(shared)
 }
 
+/// Lets a page of any site read the public door's answers from a browser (CORS).
+///
+/// Only for the public door: what it serves is public, and it takes no cookies,
+/// credentials or submissions. The own door never gets this, or any site open in
+/// a browser that can reach it could call it.
+///
+/// The header goes on every answer, refusals included: without it a page can't
+/// tell `slowDown` from a network failure. A preflight reads nothing and costs
+/// less to answer than to refuse, so it isn't charged to the client.
+fn open_to_browsers(routes: Router) -> Router {
+    use axum::http::{HeaderValue, StatusCode, header};
+    async fn preflight() -> impl IntoResponse {
+        (
+            StatusCode::NO_CONTENT,
+            [
+                (header::ACCESS_CONTROL_ALLOW_METHODS, "GET, POST, OPTIONS"),
+                (header::ACCESS_CONTROL_ALLOW_HEADERS, "*"),
+                (header::ACCESS_CONTROL_MAX_AGE, "86400"),
+            ],
+        )
+    }
+    routes
+        .route("/", options(preflight))
+        .route("/health", options(preflight))
+        .layer(axum::middleware::map_response(
+            |mut response: Response| async move {
+                response.headers_mut().insert(
+                    header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                    HeaderValue::from_static("*"),
+                );
+                response
+            },
+        ))
+}
+
 /// The routes of `--api-addr` and of the public listeners, over one set of
 /// subscriptions, which starts publishing here.
 fn apps(
@@ -1069,7 +1104,7 @@ fn apps(
             p.max_forwards,
             p.max_sessions,
         ));
-        routes(public).layer(DefaultBodyLimit::max(PUBLIC_MESSAGE))
+        open_to_browsers(routes(public).layer(DefaultBodyLimit::max(PUBLIC_MESSAGE)))
     });
     tokio::spawn(sample(shared.clone()));
     (routes(shared), public)
@@ -1319,6 +1354,58 @@ mod tests {
         );
         let (_, unknown) = post(listen(off).await, submit).await;
         assert!(unknown.contains(r#""error":"unknownCmd""#), "{unknown}");
+    }
+
+    #[tokio::test]
+    async fn browsers_may_call_the_public_door_and_not_ours() {
+        /// Status and headers, in lower case, of one raw request.
+        async fn head(addr: SocketAddr, request: &str) -> String {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut c = tokio::net::TcpStream::connect(addr).await.unwrap();
+            c.write_all(request.as_bytes()).await.unwrap();
+            let mut answer = String::new();
+            c.read_to_string(&mut answer).await.unwrap();
+            let (head, _) = answer.split_once("\r\n\r\n").unwrap();
+            head.to_lowercase()
+        }
+        const PREFLIGHT: &str = "OPTIONS / HTTP/1.1\r\nHost: a\r\nOrigin: https://a.example\r\n\
+            Access-Control-Request-Method: POST\r\n\
+            Access-Control-Request-Headers: content-type\r\nConnection: close\r\n\r\n";
+        const GARBAGE: &str = "POST / HTTP/1.1\r\nHost: a\r\nOrigin: https://a.example\r\n\
+            Content-Length: 1\r\nConnection: close\r\n\r\nx";
+        const ANY: &str = "access-control-allow-origin: *";
+        let dir = tempfile::tempdir().unwrap();
+        let mut public = public_config();
+        public.limits.max_requests = Some(1);
+        let (own, public) = apps(
+            Arc::new(test_engine(dir.path())),
+            None,
+            metrics::Shared::default(),
+            ServeConfig {
+                public: Some(public),
+                ..ServeConfig::default()
+            },
+            None,
+        );
+        let (own, public) = (listen(own).await, listen(public.unwrap()).await);
+        // Preflights don't use up the client's one request.
+        for request in [PREFLIGHT, &PREFLIGHT.replace("/ HTTP", "/health HTTP")] {
+            let h = head(public, request).await;
+            assert!(h.starts_with("http/1.1 204"), "{h}");
+            assert!(h.contains(ANY), "{h}");
+            assert!(h.contains("access-control-allow-methods: get, post"), "{h}");
+            assert!(h.contains("access-control-allow-headers: *"), "{h}");
+        }
+        // An error and a refusal can be read by the page too.
+        for status in ["400", "503"] {
+            let h = head(public, GARBAGE).await;
+            assert!(h.starts_with(&format!("http/1.1 {status}")), "{h}");
+            assert!(h.contains(ANY), "{h}");
+        }
+        for request in [PREFLIGHT, GARBAGE] {
+            let h = head(own, request).await;
+            assert!(!h.contains("access-control"), "{h}");
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Web pages can call the public listeners straight from a browser: every answer there, refusals included, carries `Access-Control-Allow-Origin: *`, and `OPTIONS` gets a preflight answer that costs the client nothing. The listeners of `--api-addr` don't send these headers.
+
 ## 0.7.2
 
 History reads take less time, CPU and memory. Measured on mainnet on the host of the public endpoint on 2026-12-20, 0.7.1 against 0.7.2, each with a mix of 660 requests it had not seen before: transactions by hash and by CTID, expanded ledgers, and three pages of `account_tx` from random points of history for four accounts.

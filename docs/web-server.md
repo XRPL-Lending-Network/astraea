@@ -82,6 +82,7 @@ The public door is for strangers. Per-client limits alone don't protect your ser
 - **Per-client limits are required.** `astraea-ingest` refuses to start with `--public-api-addr` unless at least one of `--max-requests`, `--max-response-bytes` or `--max-connections` is set. With a public door these limits apply to it alone, and the own door has none.
 - **Methods it doesn't take.** `submit`, `simulate` and `ripple_path_find` get `notSupported` (code 75), whatever `--forward-submissions` says.
 - **Size and sessions.** 256 KiB per request, `--public-max-sessions` WebSocket sessions in all, and `--public-max-accounts` accounts per session across its subscribes; more gives `invalidParams` with `accountsTooMany`.
+- **Open to browsers.** Answers carry `Access-Control-Allow-Origin: *`, refusals too, so a page of any site can call this door and tell `slowDown` from a network failure. `OPTIONS` on `/` and `/health` answers `204` and isn't charged. The own door never sends these headers: otherwise any page open in a browser that can reach it could read its answers.
 - **Shorter waits.** 0.5 seconds for a slot and 5 seconds to run, as above.
 
 Without `--public-api-addr` there is one door, and the per-client limits, if set, apply to `--api-addr`.
