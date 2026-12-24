@@ -3,6 +3,8 @@
 FROM rust:1.99.1-slim-trixie AS build
 WORKDIR /src
 COPY . .
+# jemalloc is built with make.
+RUN apt-get update && apt-get install -y --no-install-recommends make
 RUN cargo build --release --locked --workspace --bins \
  && mkdir /out \
  && cp target/release/astraea-ingest target/release/astraea-snapshot \

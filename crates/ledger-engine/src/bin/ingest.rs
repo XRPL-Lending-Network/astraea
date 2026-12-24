@@ -56,6 +56,15 @@ use tracing::{error, info, warn};
 use witness_core::evidence::ValidationEvidence;
 use witness_core::ledger::LedgerHeader;
 
+/// Answers are built on many threads and freed soon after. glibc keeps such
+/// memory in one arena per thread, up to eight per core, and rarely returns it:
+/// after a minute of history reads 1.7 of 2.1 GB were free but still held, and
+/// the public server grew by about 3 GB a day. jemalloc returns unused pages
+/// from a background thread.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 /// zstd level for state change blocks: they are rarely read, space matters more.
 const CHANGES_LEVEL: i32 = 19;
 

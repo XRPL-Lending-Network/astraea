@@ -46,6 +46,12 @@ sha2.workspace = true
 ureq.workspace = true
 ed25519-dalek.workspace = true
 
+# glibc's allocator keeps the memory that large answers free in the arena of
+# the thread that built them, and it is not returned: see `ALLOCATOR` in
+# src/bin/ingest.rs.
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = { version = "0.8", features = ["background_threads"] }
+
 [build-dependencies]
 tonic-prost-build = "0.14"
 protox = "0.9"

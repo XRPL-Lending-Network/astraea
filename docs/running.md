@@ -24,7 +24,7 @@ A working setup has four processes. Only `astraea-ingest` is needed to serve the
 RUSTFLAGS="-C target-cpu=x86-64-v3" cargo build --release
 ```
 
-On a mix of history and state requests (expanded ledgers across the whole range, transactions by hash, `account_tx` pages, account state, `book_changes`) this cut p99 latency by 14% and CPU per request by 5%. We also measured mimalloc in place of the system allocator: peak memory fell from 8.3 to 4.8 GB, but 16 parallel clients got 19% fewer requests per second, so the system allocator stays.
+On a mix of history and state requests (expanded ledgers across the whole range, transactions by hash, `account_tx` pages, account state, `book_changes`) this cut p99 latency by 14% and CPU per request by 5%. On Linux `astraea-ingest` uses jemalloc, built from source with the C compiler and `make`: glibc's allocator keeps the memory that large answers free. After 50 seconds of history reads from 8 clients the process held 0.6 GB with jemalloc and 1.9 GB with glibc, at the same speed.
 
 ## Prebuilt binaries, systemd and containers
 

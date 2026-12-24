@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `astraea-ingest` uses jemalloc on Linux. glibc's allocator kept the memory that answers freed, and the public server grew by about 3 GB a day, to 14 GB in three and a half days. In a 50-second test with 8 clients reading history the process held 0.6 GB instead of 1.9 GB, at the same speed. Building needs `make` next to the C compiler.
+
 ## 0.7.5
 
 - Web pages can call the public listeners straight from a browser: every answer there, refusals included, carries `Access-Control-Allow-Origin: *`, and `OPTIONS` gets a preflight answer that costs the client nothing. The listeners of `--api-addr` don't send these headers.
